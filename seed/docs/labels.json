@@ -1,0 +1,64 @@
+{
+  "northwind-ic-memo-q4-2026.pdf": {
+    "doc_id": "pdf-northwind-ic-memo",
+    "title": "Northwind Logistics Q4 2026 Credit Committee IC Memo",
+    "source": "credit-committee-pdf",
+    "label": {
+      "all_of": [
+        "credit"
+      ]
+    }
+  },
+  "project-falcon-board-pack.pdf": {
+    "doc_id": "pdf-falcon-board-pack",
+    "title": "Project Falcon - Strictly Confidential M&A Board Pack",
+    "source": "ib-advisory-pdf",
+    "label": {
+      "all_of": [
+        "credit",
+        "deal-falcon"
+      ]
+    }
+  },
+  "harrow-family-office-q4-statement.pdf": {
+    "doc_id": "pdf-harrow-wealth-q4",
+    "title": "Harrow Family Office - Q4 2026 Private Wealth Portfolio Review",
+    "source": "private-wealth-pdf",
+    "label": {
+      "all_of": [
+        "wealth-clients"
+      ]
+    }
+  },
+  "regional-banks-structuring-playbook.pdf": {
+    "doc_id": "pdf-regional-banks-dual",
+    "title": "Regional Banks Capital & Tier 2 Structuring Playbook",
+    "source": "structuring-pdf",
+    "label": {
+      "any_of": [
+        "deal-falcon",
+        "wealth-clients"
+      ]
+    }
+  },
+  "global-equities-q1-2027-outlook.pdf": {
+    "doc_id": "pdf-equities-q1-2027",
+    "title": "Global Equities Strategy - Q1 2027 Sector Rotation Outlook",
+    "source": "equities-strategy-pdf",
+    "label": {
+      "all_of": [
+        "equities"
+      ]
+    }
+  },
+  "global-rates-macro-brief-2027.pdf": {
+    "doc_id": "pdf-rates-macro-2027",
+    "title": "Global Rates & Macro Research Brief - 2027 Refinancing Wall",
+    "source": "firm-research-pdf",
+    "label": {
+      "all_of": [
+        "research"
+      ]
+    }
+  }
+}

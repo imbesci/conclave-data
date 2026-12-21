@@ -1,0 +1,211 @@
+"""Store 1 MCP server: the structured warehouse.
+
+Every query runs on a fresh connection as the reader role with the epoch's permitted labels set, so Postgres
+row-level security decides what comes back. Aggregates carry the labels of every row that went into them.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import os
+from decimal import Decimal
+
+from conclave_mcp_kit import (
+    ArtifactStore,
+    CoreClient,
+    Guard,
+    build_server,
+    labeled_result,
+    labeled_tx,
+    refused,
+    serve,
+    text_result,
+)
+from mcp.types import CallToolResult
+
+SERVER = "store1"
+ALLOWED_FIELDS = {"notional", "pnl", "exposure", "limit"}
+ALLOWED_GROUPS = {"issuer", "book", "sector", "desk", "rating"}
+
+
+def store_url() -> str:
+    return os.environ.get("STORE1_URL", "postgresql://conclave_mcp_reader@localhost:5432/conclave_store1")
+
+
+def _item(row: dict, *, query: str = "") -> dict:
+    return {
+        "id": row["record_id"],
+        "label_id": row["label_id"],
+        "kind": row["kind"],
+        "title": row["title"],
+        "data": row["body"],
+        "_evidence": {
+            "kind": "sql_row",
+            "table": "record",
+            "record_id": row["record_id"],
+            "record_kind": row["kind"],
+            "title": row["title"],
+            "fields": row["body"],
+        },
+    }
+
+
+def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = None, jwks: dict | None = None):
+    core = core or CoreClient(SERVER)
+    artifacts = artifacts or ArtifactStore()
+    guard = Guard(SERVER, core)
+    server = build_server(
+        SERVER,
+        "Structured warehouse: credit exposures, positions, deals and committee memos. Results are filtered to "
+        "what everyone in the space may see.",
+        jwks=jwks,
+    )
+
+    @server.tool(name="search", description="Full-text search over warehouse records. kind: exposure, position, deal, memo, note.")
+    async def search(query: str, kind: str | None = None, limit: int = 10) -> CallToolResult:
+        try:
+            call = await guard.check("search")
+        except PermissionError as exc:
+            return refused(exc)
+        limit = max(1, min(limit, 50))
+        async with labeled_tx(store_url(), call.permitted, application_name=call.claims.task_id) as conn:
+            rows = await (
+                await conn.execute(
+                    """
+                    select record_id, kind, title, body, label_id
+                    from record
+                    where label_id = any(%(permitted)s::int[])
+                      and (%(q)s = '' or tsv @@ websearch_to_tsquery('english', %(q)s))
+                      and (%(kind)s::text is null or kind = %(kind)s)
+                    order by ts_rank(tsv, websearch_to_tsquery('english', %(q)s)) desc, record_id
+                    limit %(limit)s
+                    """,
+                    {"permitted": list(call.permitted), "q": query.strip(), "kind": kind, "limit": limit},
+                )
+            ).fetchall()
+        return await labeled_result(call, core, SERVER, [_item(r, query=query.strip()) for r in rows])
+
+    @server.tool(name="get", description="Fetch one warehouse record by id.")
+    async def get(record_id: str) -> CallToolResult:
+        try:
+            call = await guard.check("get")
+        except PermissionError as exc:
+            return refused(exc)
+        async with labeled_tx(store_url(), call.permitted, application_name=call.claims.task_id) as conn:
+            row = await (
+                await conn.execute(
+                    "select record_id, kind, title, body, label_id from record where record_id = %s and label_id = any(%s::int[])",
+                    (record_id, list(call.permitted)),
+                )
+            ).fetchone()
+        if not row:
+            # Same answer whether the record is missing or hidden: the store never confirms what it withholds.
+            return text_result("no such record", is_error=True)
+        return await labeled_result(call, core, SERVER, [_item(row)])
+
+    @server.tool(
+        name="aggregate",
+        description="Sum a numeric field over records of one kind, grouped by a field. "
+        f"sum_field: {sorted(ALLOWED_FIELDS)}; group_by: {sorted(ALLOWED_GROUPS)}.",
+    )
+    async def aggregate(kind: str, sum_field: str, group_by: str) -> CallToolResult:
+        try:
+            call = await guard.check("aggregate")
+        except PermissionError as exc:
+            return refused(exc)
+        if sum_field not in ALLOWED_FIELDS or group_by not in ALLOWED_GROUPS:
+            return text_result("unsupported field", is_error=True)
+        async with labeled_tx(store_url(), call.permitted, application_name=call.claims.task_id) as conn:
+            rows = await (
+                await conn.execute(
+                    f"""
+                    select body->>'{group_by}' as grp,
+                           sum((body->>'{sum_field}')::numeric) as total,
+                           count(*) as n,
+                           array_agg(distinct label_id) as label_ids
+                    from record
+                    where label_id = any(%s::int[]) and kind = %s and body ? %s
+                    group by 1 order by 2 desc nulls last
+                    """,
+                    (list(call.permitted), kind, sum_field),
+                )
+            ).fetchall()
+        contributing = sorted({lid for r in rows for lid in r["label_ids"]})
+        groups = [
+            {"group": r["grp"],
+             "total": float(r["total"]) if isinstance(r["total"], Decimal) else r["total"], "count": r["n"],
+             "label_ids": r["label_ids"]}
+            for r in rows
+        ]
+        # Each group row lists its own labels; the result as a whole carries every contributing label.
+        agg_ref = f"agg:{kind}:{sum_field}:by:{group_by}"
+        agg_ev = {
+            "kind": "sql_aggregate",
+            "title": f"SUM({sum_field}) on {kind} grouped by {group_by}",
+            "sql": (
+                f"SELECT body->>'{group_by}' AS grp, SUM((body->>'{sum_field}')::numeric) AS total, COUNT(*) AS n "
+                f"FROM record WHERE label_id = ANY($permitted) AND kind = '{kind}' AND body ? '{sum_field}' "
+                "GROUP BY 1 ORDER BY 2 DESC NULLS LAST"
+            ),
+            "rows": [{k: v for k, v in g.items() if k != "label_ids"} for g in groups],
+        }
+        return await labeled_result(
+            call,
+            core,
+            SERVER,
+            [],
+            extra_label_ids=contributing,
+            payload=groups,
+            extra_object_ref=agg_ref,
+            extra_evidence=agg_ev,
+        )
+
+    @server.tool(
+        name="export",
+        description="Export matching records as a CSV artifact for a sandbox to load. Returns the artifact id, not the rows.",
+    )
+    async def export(query: str, kind: str | None = None, name: str = "store1-export.csv") -> CallToolResult:
+        try:
+            call = await guard.check("export")
+        except PermissionError as exc:
+            return refused(exc)
+        async with labeled_tx(store_url(), call.permitted, application_name=call.claims.task_id) as conn:
+            rows = await (
+                await conn.execute(
+                    """
+                    select record_id, kind, title, body, label_id from record
+                    where label_id = any(%(permitted)s::int[])
+                      and (%(q)s = '' or tsv @@ websearch_to_tsquery('english', %(q)s))
+                      and (%(kind)s::text is null or kind = %(kind)s)
+                    order by record_id limit 5000
+                    """,
+                    {"permitted": list(call.permitted), "q": query.strip(), "kind": kind},
+                )
+            ).fetchall()
+        if not rows:
+            return text_result("nothing matched", is_error=True)
+        fields = sorted({k for r in rows for k in r["body"]})
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["record_id", "kind", "title", *fields])
+        for r in rows:
+            writer.writerow([r["record_id"], r["kind"], r["title"], *[r["body"].get(f, "") for f in fields]])
+        data = buf.getvalue().encode()
+        label_ids = sorted({r["label_id"] for r in rows})
+        uri = await artifacts.put(call.claims.space, call.claims.epoch, name, data)
+        artifact_id = await core.create_artifact(
+            space_id=call.claims.space, epoch=call.claims.epoch, task_id=call.claims.task_id,
+            label_ids=label_ids, uri=uri, kind="csv", name=name, size_bytes=len(data),
+        )
+        return await labeled_result(
+            call, core, SERVER, [], extra_label_ids=label_ids, artifact_ids=[artifact_id],
+            summary=f"exported {len(rows)} rows to {artifact_id}",
+            payload=[{"artifact_id": artifact_id, "rows": len(rows), "columns": ["record_id", "kind", "title", *fields]}],
+        )
+
+    return server
+
+
+def main() -> None:
+    serve(create(), 8201)

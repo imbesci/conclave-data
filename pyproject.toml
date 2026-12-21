@@ -1,0 +1,44 @@
+[project]
+name = "conclave-data-workspace"
+version = "0.1.0"
+description = "Conclave data namespace: MCP servers for the three stores and for actions"
+requires-python = ">=3.12"
+
+[tool.uv]
+package = false
+default-groups = ["dev", "core"]
+
+[tool.uv.workspace]
+members = ["packages/*", "services/*"]
+
+[tool.uv.sources]
+conclave-mcp-kit = { path = "../conclave-core/packages/conclave-mcp-kit", editable = true }
+store1-mcp = { workspace = true }
+docs-mcp = { workspace = true }
+crm-mcp = { workspace = true }
+crm-mock = { workspace = true }
+actions-mcp = { workspace = true }
+conclave-seed = { workspace = true }
+# Core services are only needed to run the integration tests, which boot a real core next to the stores.
+session-svc = { path = "../conclave-core/services/session-svc", editable = true }
+policy-svc = { path = "../conclave-core/services/policy-svc", editable = true }
+broker-svc = { path = "../conclave-core/services/broker-svc", editable = true }
+conclave-db = { path = "../conclave-core/packages/conclave-db", editable = true }
+conclave-policy = { path = "../conclave-core/packages/conclave-policy", editable = true }
+conclave-service = { path = "../conclave-core/packages/conclave-service", editable = true }
+# Shared contracts come from conclave-core. Locally the repos sit side by side; CI checks conclave-core out next to this repo.
+conclave-contracts = { path = "../conclave-core/packages/conclave-contracts", editable = true }
+conclave-labels = { path = "../conclave-core/packages/conclave-labels", editable = true }
+
+[dependency-groups]
+dev = ["pytest>=8.3", "pytest-asyncio>=0.24", "ruff>=0.8", "httpx>=0.28"]
+core = ["session-svc", "policy-svc", "broker-svc", "conclave-db", "conclave-policy", "conclave-service"]
+
+[tool.pytest.ini_options]
+testpaths = ["packages", "services", "tests"]
+asyncio_mode = "auto"
+addopts = "-q --import-mode=importlib"
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"

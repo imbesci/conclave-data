@@ -1,0 +1,6 @@
+apiVersion: v2
+name: conclave-data
+description: Conclave data plane (MCP servers for the three stores, actions, and the relay) for the data namespace
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

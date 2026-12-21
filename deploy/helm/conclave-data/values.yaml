@@ -1,0 +1,76 @@
+image:
+  repository: 000000000000.dkr.ecr.us-east-1.amazonaws.com/conclave-data
+  tag: latest
+  pullPolicy: IfNotPresent
+
+# The pod role (EKS Pod Identity) allows rds-db:connect for the reader and writer users only, s3:GetObject and
+# s3:PutObject on the artifact bucket, bedrock:InvokeModel for the embedding model, and ses:SendEmail for the relay.
+aws:
+  region: us-east-1
+
+# Store RDS (separate from the core app RDS). Every login uses a 15-minute IAM token.
+stores:
+  host: conclave-stores.cluster-xxxx.us-east-1.rds.amazonaws.com
+  port: 5432
+  iamAuth: true
+  store1Db: conclave_store1
+  docsDb: conclave_docs
+  actionsDb: conclave_actions
+  readerUser: conclave_mcp_reader
+  actionsUser: conclave_actions_writer
+  # Migrations run as the admin user; its URL comes from this Secret (synced from Secrets Manager).
+  adminSecret: conclave-stores-admin
+
+core:
+  sessionUrl: http://conclave-session.core.svc.cluster.local
+  policyUrl: http://conclave-policy.core.svc.cluster.local
+  brokerJwksUrl: http://conclave-broker.core.svc.cluster.local/.well-known/jwks.json
+  brokerIssuer: https://broker.conclave.internal
+  mcpAudienceBase: https://mcp.conclave.internal/
+
+artifacts:
+  base: s3://conclave-artifacts-000000000000/artifacts
+
+embedder: bedrock      # or "hashing" for clusters without Bedrock
+
+crm:
+  url: https://crm.internal.example   # the real store 3; ignored when crmMock.enabled
+  apiKeySecret: conclave-crm-api-key     # Secret with key "api-key"
+
+crmMock:
+  enabled: false
+
+relay:
+  mode: ses
+  emailDomain: example.com
+  emailFrom: conclave-noreply@example.com
+
+otel:
+  endpoint: http://otel-collector.observability:4318
+
+servers:
+  store1:
+    command: store1-mcp
+    replicas: 2
+    resources: { requests: { cpu: 100m, memory: 192Mi }, limits: { memory: 384Mi } }
+  docs:
+    command: docs-mcp
+    replicas: 2
+    resources: { requests: { cpu: 200m, memory: 256Mi }, limits: { memory: 512Mi } }
+  crm:
+    command: crm-mcp
+    replicas: 2
+    resources: { requests: { cpu: 100m, memory: 192Mi }, limits: { memory: 384Mi } }
+  actions:
+    command: actions-mcp
+    replicas: 2
+    resources: { requests: { cpu: 100m, memory: 192Mi }, limits: { memory: 384Mi } }
+
+migrations:
+  enabled: true
+
+# Opt-in POC demo seed Job (`conclave-seed --only stores`). Disabled by default so production clusters never seed demo data.
+seed:
+  enabled: false
+  # Optional ConfigMap name containing custom seed files (mounted at /seed-override as CONCLAVE_SEED_DIR).
+  configMapName: ""

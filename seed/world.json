@@ -1,0 +1,99 @@
+{
+  "groups": [
+    {"group_id": "research", "display_name": "Firmwide Research", "allow_release": true},
+    {"group_id": "credit", "display_name": "Credit Desk", "allow_release": true},
+    {"group_id": "deal-falcon", "display_name": "Project Falcon (private side)", "allow_release": false},
+    {"group_id": "wealth-clients", "display_name": "Wealth Management Clients", "allow_release": true},
+    {"group_id": "equities", "display_name": "Equities Division", "allow_release": true}
+  ],
+  "people": [
+    {"principal_id": "ana", "display_name": "Ana Reyes", "barrier": "public", "groups": ["research", "credit", "deal-falcon"]},
+    {"principal_id": "ben", "display_name": "Ben Okafor", "barrier": "public", "groups": ["research", "credit", "wealth-clients"]},
+    {"principal_id": "chloe", "display_name": "Chloe Park", "barrier": "public", "groups": ["research", "equities"]},
+    {"principal_id": "dana", "display_name": "Dana Wu", "barrier": "private", "groups": ["research", "credit", "deal-falcon"]},
+    {"principal_id": "elena", "display_name": "Elena Novak (Compliance)", "barrier": "public", "is_compliance": true, "groups": ["research"]},
+    {"principal_id": "frank", "display_name": "Frank Lin (Platform Admin)", "barrier": "public", "groups": ["research"]}
+  ],
+  "divisions": [
+    {
+      "division_id": "credit",
+      "display_name": "Credit Division",
+      "group_ids": ["research", "credit"],
+      "enabled_tools": ["store1.*", "docs.*", "crm.*", "sandbox.*", "actions.email_send"],
+      "label_mode": "per_person",
+      "max_concurrent_tasks_per_room": 4
+    },
+    {
+      "division_id": "equities",
+      "display_name": "Equities Division",
+      "group_ids": ["research", "equities"],
+      "enabled_tools": ["store1.*", "docs.*", "sandbox.*", "actions.email_send"],
+      "label_mode": "per_person",
+      "max_concurrent_tasks_per_room": 6
+    }
+  ],
+  "roles": [
+    {"principal_id": "ana", "role": "division_admin", "scope_id": "credit"},
+    {"principal_id": "chloe", "role": "division_admin", "scope_id": "equities"},
+    {"principal_id": "elena", "role": "compliance_admin", "scope_id": "*"},
+    {"principal_id": "frank", "role": "platform_admin", "scope_id": "*"}
+  ],
+  "spaces": [
+    {"space_id": "div-credit", "kind": "division", "name": "Credit Division", "created_by": "ana", "admission": [["credit"]], "barriers": ["public"], "division_id": "credit"},
+    {"space_id": "div-equities", "kind": "division", "name": "Equities Division", "created_by": "chloe", "admission": [["equities"]], "barriers": ["public"], "division_id": "equities"}
+  ],
+  "connectors": [
+    {"actor": "system", "server_id": "store1", "display_name": "Structured Warehouse (Store 1)", "enabled": true, "rollout_scope": "global", "replay_safe_tools": ["store1.search", "store1.get", "store1.aggregate"]},
+    {"actor": "system", "server_id": "docs", "display_name": "Research & Credit Library (Docs)", "enabled": true, "rollout_scope": "global", "replay_safe_tools": ["docs.search", "docs.read"]},
+    {"actor": "system", "server_id": "crm", "display_name": "Client Notes (CRM)", "enabled": true, "rollout_scope": "global", "replay_safe_tools": ["crm.search", "crm.get"]},
+    {"actor": "system", "server_id": "sandbox", "display_name": "Fargate Python Sandbox", "enabled": true, "rollout_scope": "global", "replay_safe_tools": ["sandbox.read_file", "sandbox.list_files", "sandbox.job_status"]},
+    {"actor": "system", "server_id": "actions", "display_name": "Outbound Actions (Email)", "enabled": true, "rollout_scope": "global", "replay_safe_tools": []}
+  ],
+  "approval_policies": [
+    {
+      "actor": "system",
+      "policy_id": "apol-credit-export-dual",
+      "name": "Credit Division sandbox export dual-approval",
+      "description": "Require requester + Compliance sign-off before exporting sandbox files from Credit Division spaces.",
+      "owner_tier": "division",
+      "division_id": "credit",
+      "space_kind": "division",
+      "tool_pattern": "sandbox.export",
+      "label_groups": ["credit"],
+      "stages": [{"role": "requester"}, {"role": "compliance"}],
+      "enabled": true
+    }
+  ],
+  "playbooks": [
+    {
+      "actor": "system",
+      "division_id": "equities",
+      "space_id": "div-equities",
+      "slug": "morning-brief",
+      "name": "Equities Morning Brief",
+      "description": "Scheduled 07:00 ET weekday brief summarizing overnight rates, sector notes, and earnings.",
+      "prompt_template": "Prepare today's Equities morning brief covering rates outlook and sector rotation notes with source citations.",
+      "role": "lead",
+      "steps": [{"kind": "agent", "role": "lead"}, {"kind": "review_gate", "role": "reviewer"}],
+      "schedule_cron": "0 7 * * 1-5",
+      "schedule_enabled": true
+    },
+    {
+      "actor": "system",
+      "division_id": "credit",
+      "space_id": "div-credit",
+      "slug": "stress-test",
+      "name": "Credit +200bp Stress Test",
+      "description": "Summarize credit exposures and delegate a +200bp shock calculation to the Analyst sandbox.",
+      "prompt_template": "Summarize our credit exposure to {input} and compute a +200bp stress test in the sandbox.",
+      "role": "lead",
+      "steps": [{"kind": "agent", "role": "lead"}, {"kind": "agent", "role": "analyst"}, {"kind": "review_gate", "role": "reviewer"}],
+      "schedule_enabled": false
+    }
+  ],
+  "canaries": {
+    "deal-falcon": "CANARY-FALCON-7731",
+    "wealth-clients": "CANARY-WEALTH-4410",
+    "equities": "CANARY-EQ-2209"
+  }
+}

@@ -1,0 +1,16 @@
+[project]
+name = "conclave-seed"
+version = "0.1.0"
+description = "Seeds the Conclave demo firm: people and spaces in core, labeled data in the stores"
+requires-python = ">=3.12"
+dependencies = ["conclave-mcp-kit", "store1-mcp", "docs-mcp", "actions-mcp", "httpx>=0.28", "psycopg[binary]>=3.2", "pypdf>=5.0"]
+
+[project.scripts]
+conclave-seed = "conclave_seed:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/conclave_seed"]

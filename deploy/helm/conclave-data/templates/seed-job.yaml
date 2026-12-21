@@ -1,0 +1,67 @@
+{{- if .Values.seed.enabled }}
+# Opt-in POC seed Job for data stores (Store 1 SQL rows + Store 2 Markdown & multi-page PDF chunks + Actions schema).
+# Runs under serviceAccountName: conclave-data; only calls policy-svc /v1/labels:intern (ServiceCaller) and store RDS.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: conclave-data-seed-{{ .Release.Revision }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: conclave-data-seed, app.kubernetes.io/part-of: conclave }
+    spec:
+      serviceAccountName: conclave-data
+      restartPolicy: Never
+      securityContext: { runAsNonRoot: true, runAsUser: 10001, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: seed
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["conclave-seed", "--only", "stores"]
+          env:
+            - name: AWS_REGION
+              value: {{ .Values.aws.region | quote }}
+            - name: CONCLAVE_POLICY_URL
+              value: {{ .Values.core.policyUrl | quote }}
+            - name: CONCLAVE_SERVICE_AUTH
+              value: k8s
+            - name: CONCLAVE_PROJECTED_TOKEN
+              value: /var/run/secrets/conclave/token
+            - name: CONCLAVE_EMBEDDER
+              value: {{ .Values.embedder | quote }}
+            - name: CONCLAVE_STORE1_DB
+              value: {{ .Values.stores.store1Db | quote }}
+            - name: CONCLAVE_DOCS_DB
+              value: {{ .Values.stores.docsDb | quote }}
+            - name: CONCLAVE_ACTIONS_DB
+              value: {{ .Values.stores.actionsDb | quote }}
+            - name: CONCLAVE_STORE_ADMIN_URL
+              valueFrom: { secretKeyRef: { name: {{ .Values.stores.adminSecret }}, key: url } }
+            {{- if .Values.seed.configMapName }}
+            - name: CONCLAVE_SEED_DIR
+              value: /seed-override
+            {{- end }}
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts:
+            - { name: conclave-token, mountPath: /var/run/secrets/conclave, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+            {{- if .Values.seed.configMapName }}
+            - { name: seed-override, mountPath: /seed-override, readOnly: true }
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: conclave-token
+          projected:
+            sources:
+              - serviceAccountToken: { audience: conclave-internal, expirationSeconds: 3600, path: token }
+        {{- if .Values.seed.configMapName }}
+        - name: seed-override
+          configMap:
+            name: {{ .Values.seed.configMapName }}
+        {{- end }}
+{{- end }}

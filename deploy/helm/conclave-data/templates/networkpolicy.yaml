@@ -1,0 +1,69 @@
+# Default-deny for the data namespace. Only agent workers and sandbox tools may call the MCP servers, and the
+# servers may reach only core, the stores, AWS endpoints and the CRM.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: data-default-deny
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: data-mcp-ingress
+spec:
+  podSelector:
+    matchLabels: { conclave/role: mcp-server }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: agents } }
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: sandbox } }
+          podSelector: { matchLabels: { app.kubernetes.io/name: conclave-sandbox-mcp } }
+      ports: [{ port: 8080 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: data-egress
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/part-of: conclave }
+  policyTypes: [Egress]
+  egress:
+    - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: core } } }]
+      ports: [{ port: 80 }, { port: 8080 }]
+    - ports: [{ port: 5432 }]   # store RDS; its security group admits only this namespace's pods
+    - ports: [{ port: 443 }]    # S3, Bedrock, SES, STS and RDS signing through VPC endpoints, and the CRM
+    - to: [{ ipBlock: { cidr: 169.254.170.23/32 } }]
+      ports: [{ port: 80 }]     # EKS Pod Identity Agent
+    - ports: [{ port: 4318 }]   # OTel collector
+    - to: [{ namespaceSelector: {}, podSelector: { matchLabels: { k8s-app: kube-dns } } }]
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+{{- if .Values.crmMock.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: data-crm-mock
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: conclave-crm-mock }
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{ podSelector: { matchLabels: { app.kubernetes.io/name: conclave-mcp-crm } } }]
+      ports: [{ port: 8080 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: data-crm-mock-egress
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: conclave-mcp-crm }
+  policyTypes: [Egress]
+  egress:
+    - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: conclave-crm-mock } } }]
+      ports: [{ port: 80 }, { port: 8080 }]
+{{- end }}
