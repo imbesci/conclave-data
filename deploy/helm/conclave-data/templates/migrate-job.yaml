@@ -1,5 +1,7 @@
 {{- if .Values.migrations.enabled }}
 # Applies each store's migrations as the admin user before the servers roll out.
+# Uses the namespace default ServiceAccount (no Pod Identity / projected token needed) so pre-install runs cleanly
+# before the conclave-data ServiceAccount exists.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -13,11 +15,13 @@ spec:
     metadata:
       labels: { app.kubernetes.io/name: conclave-data-migrate, app.kubernetes.io/part-of: conclave }
     spec:
+      automountServiceAccountToken: false
       restartPolicy: Never
-      {{- include "conclave-data.pod" . | nindent 6 }}
+      securityContext: { runAsNonRoot: true, runAsUser: 10001, seccompProfile: { type: RuntimeDefault } }
       containers:
         - name: migrate
-          {{- include "conclave-data.container" . | nindent 10 }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["sh", "-c"]
           args:
             - >-
@@ -27,4 +31,10 @@ spec:
           env:
             - name: ADMIN_URL
               valueFrom: { secretKeyRef: { name: {{ .Values.stores.adminSecret }}, key: url } }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: tmp
+          emptyDir: {}
 {{- end }}
