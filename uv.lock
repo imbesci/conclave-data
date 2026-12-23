@@ -539,6 +539,9 @@ dependencies = [
     { name = "actions-mcp" },
     { name = "conclave-mcp-kit" },
     { name = "docs-mcp" },
+    { name = "duke-sheets" },
+    { name = "extend-pages" },
+    { name = "extend-slides" },
     { name = "httpx" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pypdf" },
@@ -550,6 +553,9 @@ requires-dist = [
     { name = "actions-mcp", editable = "services/actions-mcp" },
     { name = "conclave-mcp-kit", editable = "../conclave-core/packages/conclave-mcp-kit" },
     { name = "docs-mcp", editable = "services/docs-mcp" },
+    { name = "duke-sheets", specifier = ">=0.1.20" },
+    { name = "extend-pages", specifier = ">=0.6.7" },
+    { name = "extend-slides", specifier = ">=0.6.4" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
     { name = "pypdf", specifier = ">=5.0" },
@@ -689,6 +695,45 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [{ name = "conclave-mcp-kit", editable = "../conclave-core/packages/conclave-mcp-kit" }]
+
+[[package]]
+name = "duke-sheets"
+version = "0.1.20"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/4d/d6/76ab22d3fa89bae337b3588c75476abc21a3b5f154ad8d5c8e6a262ff370/duke_sheets-0.1.20.tar.gz", hash = "sha256:f4ee9e755a1ea96146193ba473bc27c634b271cac3821d0857457bebdacb940e", size = 11631323, upload-time = "2026-09-27T19:55:51.472Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/10/7b/0a69b81725ce252c26693a42f1ffe752a37b91eab1c4902e33fa7f576051/duke_sheets-0.1.20-cp38-abi3-macosx_10_12_x86_64.whl", hash = "sha256:e803887bcb48ed5c331c188912980827a5261b1d992d6d619338bf6c685730f6", size = 4421617, upload-time = "2026-09-27T19:55:42.166Z" },
+    { url = "https://files.pythonhosted.org/packages/b1/3a/6c789ede49efd510c2fe67db22f2371947bcb78b762aaeacb3442c6cefd1/duke_sheets-0.1.20-cp38-abi3-macosx_11_0_arm64.whl", hash = "sha256:491efa7379d4ec0e3557b777d47f28f2f909737e7e803adc17d0b9a78cf8bba8", size = 4314744, upload-time = "2026-09-27T19:55:44.016Z" },
+    { url = "https://files.pythonhosted.org/packages/f5/4d/234e1196b0a926e750a0fae60abac0892d04824c497e37ba810e1bb5f6bb/duke_sheets-0.1.20-cp38-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:22fb80488f8f3e0334570a6b15428a4d89aa6dd6307bfb87bcafec688ba14b6c", size = 4390420, upload-time = "2026-09-27T19:55:45.766Z" },
+    { url = "https://files.pythonhosted.org/packages/a1/b1/1827a7c37a9e5b9b58f1c4e85989568ba0ce817911206a23d2894ef6a977/duke_sheets-0.1.20-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:884e0b55401d22f732007f2f638ad46fd7b595efb07ae481bd9ade8114efe80e", size = 4638326, upload-time = "2026-09-27T19:55:47.443Z" },
+    { url = "https://files.pythonhosted.org/packages/f6/5d/bb2e80ca98536760d0c4834f41084e98b88bf2b341e8a6ae96187a300c30/duke_sheets-0.1.20-cp38-abi3-win_amd64.whl", hash = "sha256:62e61bd3be2fc470a8119e226a1c5a81c9d05326a1b1ccc8b417c36c042b456f", size = 4387380, upload-time = "2026-09-27T19:55:49.057Z" },
+]
+
+[[package]]
+name = "extend-pages"
+version = "0.6.7"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/67/40/8a1ce73b5ef3349fdb7546603fae82545f85ea53d9dd9abae3ea1b9932ac/extend_pages-0.6.7.tar.gz", hash = "sha256:9636cd49e6212cf0bf77b61563e5551a7b39827ba4968dbff08fdd235eb16bed", size = 4278433, upload-time = "2026-12-22T16:55:09.426Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/bb/f2/51a7bcc2383995c4357cfde7df3d533585299b9f4119a62f8e3fd3144006/extend_pages-0.6.7-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:89747aa371965f0fd02c2887a7aa5b951d4b4a4adcca7d5db0a6d0a9d7f0e073", size = 9123406, upload-time = "2026-12-22T16:54:33.294Z" },
+    { url = "https://files.pythonhosted.org/packages/33/09/16cb89b86fcbf302b1cbdd9acb5b401a7b727c29df957f87773d5bb3fa2a/extend_pages-0.6.7-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:faa8165ac327821929e515a0cb4db3c182602e604e7da1a0934661c765a10b74", size = 8826840, upload-time = "2026-12-22T16:54:35.729Z" },
+    { url = "https://files.pythonhosted.org/packages/1c/72/eead0da51f9204b5205f41ac6c0a77ccad4426969e5677011c8dae4a45ed/extend_pages-0.6.7-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:17cca1da3111993bb62f319d391d9b8cc327818024bb3eb56e08feb4113082bc", size = 9249596, upload-time = "2026-12-22T16:54:38.089Z" },
+    { url = "https://files.pythonhosted.org/packages/3c/31/f801c7c279c4b3100ca31b4c0f542007a4451049d132c8201db2b748b9b7/extend_pages-0.6.7-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:a27767e9566521ea40a9c5365165ebcd73a9fd1c124c188044a962f82cb46a50", size = 9632772, upload-time = "2026-12-22T16:54:40.604Z" },
+    { url = "https://files.pythonhosted.org/packages/f5/a4/acf95b7fa0cc25413f5db9da642a17c0ae0fb8f0fc0c699d372488ac93c6/extend_pages-0.6.7-cp310-abi3-win_amd64.whl", hash = "sha256:c1344d82d06d5160be2e9fa08f9e02c8a563249f258dc08482239e8bf7febde4", size = 9134759, upload-time = "2026-12-22T16:54:43.306Z" },
+]
+
+[[package]]
+name = "extend-slides"
+version = "0.6.4"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/49/cc/6d1344a31240369e6b8d47711cbfd44a19c427093a07009510e46c929d33/extend_slides-0.6.4.tar.gz", hash = "sha256:625fe0a51551f43f0bd71a970ec1682ef697e0f9e42ab94eedbc7f58387d6b5b", size = 3962506, upload-time = "2026-12-22T16:55:12.369Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/51/8d/0deea486eebf5f630d5cfb22cf68d485616fd4d93a24d6d9cdeac397917b/extend_slides-0.6.4-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:9679e6a82872461f89b130253368cc22043e0276861da4dee066de9beaed2fc6", size = 6928456, upload-time = "2026-12-22T16:54:46.888Z" },
+    { url = "https://files.pythonhosted.org/packages/07/72/db7baa308d7e38349e7ffd981ab9e94bed38731109a7143d836179e4260a/extend_slides-0.6.4-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:40514a2d150eacbfda2eff28ac9cb84d62b64d6582495042435b44253c7bba14", size = 6793921, upload-time = "2026-12-22T16:54:50.35Z" },
+    { url = "https://files.pythonhosted.org/packages/6e/89/a24b9386b4641853d84001805175e1446bda57e6b08deaf35d6acd3e8367/extend_slides-0.6.4-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:270e2b2a5f1ce8146365d0d3a4727940804032a58c0ab67bd71a174fd7a2690d", size = 7165590, upload-time = "2026-12-22T16:54:53.596Z" },
+    { url = "https://files.pythonhosted.org/packages/9d/f4/8e8c4100c094337279a2f165d03e4a74d93386ab308c745cf3c6dcb4cede/extend_slides-0.6.4-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:79d1d9befd6ffe3fcd13a50ca51ebcd400ffa6460dac1b3ec2c0ec7abb53de2d", size = 7392408, upload-time = "2026-12-22T16:54:58.581Z" },
+    { url = "https://files.pythonhosted.org/packages/40/7a/6f15449781c115117a53d2657e2fcbc26ce0d60dfef5a6efc66ff7b4ee19/extend_slides-0.6.4-cp310-abi3-win_amd64.whl", hash = "sha256:09e4f45b55c1967538f6c95bbfed8c6caabc08a2f1f21ed68508203ccc7b5239", size = 6848192, upload-time = "2026-12-22T16:55:03.633Z" },
+]
 
 [[package]]
 name = "fastapi"

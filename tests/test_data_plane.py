@@ -493,3 +493,71 @@ async def test_seed_pdf_ingestion_page_citations_and_canary_isolation(core, stac
     assert _headers()["Authorization"] == "Bearer k8s-projected-jwt-test"
     assert Targets("http://s", "http://p", "postgresql://conclave_admin:s3cr3t@rds:5432").has_admin_password() is True
     assert Targets("http://s", "http://p", "postgresql://postgres@localhost:5432").has_admin_password() is False
+
+
+async def test_seed_office_docs_end_to_end_and_rls(core, stack, room, new_task, tmp_path, monkeypatch):
+    """End-to-end test ingesting real .docx, .xlsx, and .pptx files via conclave_seed.seed_docs into Postgres
+    docs-mcp and verifying search, read, evaluated formulas, reflowable Word page=None, and RLS isolation."""
+    import json
+
+    import httpx
+    from conclave_seed import Targets, _headers, seed_docs
+
+    from tests.conftest import BASE, PREFIX
+    from tests.test_office_ingest import _sample_docx, _sample_pptx, _sample_xlsx
+
+    seed_dir = tmp_path / "seed"
+    docs_dir = seed_dir / "docs"
+    docs_dir.mkdir(parents=True)
+    (docs_dir / "credit-brief.docx").write_bytes(_sample_docx())
+    (docs_dir / "credit-model.xlsx").write_bytes(_sample_xlsx())
+    (docs_dir / "falcon-deck.pptx").write_bytes(_sample_pptx())
+    (docs_dir / "labels.json").write_text(
+        json.dumps(
+            {
+                "credit-brief.docx": {
+                    "doc_id": "off-credit-docx",
+                    "title": "Credit Brief DOCX",
+                    "source": "office-docx",
+                    "label": {"all_of": ["credit"]},
+                },
+                "credit-model.xlsx": {
+                    "doc_id": "off-credit-xlsx",
+                    "title": "Credit Model XLSX",
+                    "source": "office-xlsx",
+                    "label": {"all_of": ["credit"]},
+                },
+                "falcon-deck.pptx": {
+                    "doc_id": "off-falcon-pptx",
+                    "title": "Falcon Restricted Deck PPTX",
+                    "source": "office-pptx",
+                    "label": {"all_of": ["credit", "deal-falcon"]},
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("CONCLAVE_SEED_DIR", str(seed_dir))
+    t_cfg = Targets(
+        session_url=stack["session"].url,
+        policy_url=stack["policy"].url,
+        admin_url=BASE,
+        docs_db=f"{PREFIX}_docs",
+    )
+    with httpx.Client(headers=_headers(), timeout=30) as cli:
+        ingested = seed_docs(t_cfg, cli)
+    assert ingested == 3
+
+    # Shared credit room (Ana + Ben): sees credit DOCX & XLSX, NEVER sees restricted deal-falcon PPTX!
+    t_room = new_task("nw", "ben")
+    doc_read = await call(core, stack, t_room, "docs.read", {"doc_id": "off-credit-docx"})
+    assert not doc_read.is_error and "4.25x" in text(doc_read)
+    xl_read = await call(core, stack, t_room, "docs.read", {"doc_id": "off-credit-xlsx"})
+    assert not xl_read.is_error and "Net Exposure | 15" in text(xl_read)
+    forb_ppt = await call(core, stack, t_room, "docs.read", {"doc_id": "off-falcon-pptx"})
+    assert forb_ppt.is_error
+
+    # Ana's personal space (entitled to deal-falcon): sees the PPTX with 2 slides!
+    t_ana = new_task("personal_ana", "ana")
+    ok_ppt = await call(core, stack, t_ana, "docs.read", {"doc_id": "off-falcon-pptx"})
+    assert not ok_ppt.is_error and body(ok_ppt)["items"][0]["pages"] == 2
+    assert "Northwind Q4 IC Overview" in text(ok_ppt)

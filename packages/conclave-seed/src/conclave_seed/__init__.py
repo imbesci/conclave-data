@@ -213,14 +213,19 @@ def _upsert_document(
 def seed_docs(t: Targets, client: httpx.Client) -> int:
     from docs_mcp.embed import chunk_text, embedder, to_pgvector
 
+    from .office_ingest import OFFICE_EXTENSIONS, extract_office_pages
+
     ensure_database(f"{t.admin_url}/postgres", t.docs_db)
     apply_migrations(t.db(t.docs_db), "docs_mcp")
     emb = embedder()
     docs_dir = _seed_dir() / "docs"
     md_files = sorted(docs_dir.glob("*.md"))
     pdf_files = sorted(docs_dir.glob("*.pdf"))
+    office_files = sorted(
+        f for f in docs_dir.iterdir() if f.is_file() and f.suffix.lower() in OFFICE_EXTENSIONS
+    )
     labels_path = docs_dir / "labels.json"
-    pdf_labels: dict[str, dict] = json.loads(labels_path.read_text()) if labels_path.exists() else {}
+    doc_labels: dict[str, dict] = json.loads(labels_path.read_text()) if labels_path.exists() else {}
 
     count = 0
     with _ingest_conn(t, t.docs_db) as conn:
@@ -244,7 +249,7 @@ def seed_docs(t: Targets, client: httpx.Client) -> int:
             count += 1
 
         for f in pdf_files:
-            meta = pdf_labels.get(f.name)
+            meta = doc_labels.get(f.name)
             if not meta:
                 raise ValueError(f"PDF {f.name} is missing an entry in {labels_path}")
             label = meta["label"]
@@ -262,6 +267,30 @@ def seed_docs(t: Targets, client: httpx.Client) -> int:
                 label=label,
                 label_id=label_id,
                 chunks_with_pages=chunks_with_pages,
+                emb=emb,
+                to_pgvector=to_pgvector,
+            )
+            count += 1
+
+        for f in office_files:
+            meta = doc_labels.get(f.name)
+            if not meta:
+                raise ValueError(f"Office document {f.name} is missing an entry in {labels_path}")
+            label = meta["label"]
+            label_id = _intern(client, t, label)
+            office_chunks: list[tuple[int | None, str]] = []
+            for page_num, page_text in extract_office_pages(f):
+                for c in chunk_text(page_text, max_chars=400):
+                    office_chunks.append((page_num, c))
+            _upsert_document(
+                conn,
+                doc_id=meta["doc_id"],
+                title=meta["title"],
+                source=meta["source"],
+                uri=f"seed://docs/{f.name}",
+                label=label,
+                label_id=label_id,
+                chunks_with_pages=office_chunks,
                 emb=emb,
                 to_pgvector=to_pgvector,
             )

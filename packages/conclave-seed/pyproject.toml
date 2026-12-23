@@ -3,7 +3,18 @@ name = "conclave-seed"
 version = "0.1.0"
 description = "Seeds the Conclave demo firm: people and spaces in core, labeled data in the stores"
 requires-python = ">=3.12"
-dependencies = ["conclave-mcp-kit", "store1-mcp", "docs-mcp", "actions-mcp", "httpx>=0.28", "psycopg[binary]>=3.2", "pypdf>=5.0"]
+dependencies = [
+    "conclave-mcp-kit",
+    "store1-mcp",
+    "docs-mcp",
+    "actions-mcp",
+    "httpx>=0.28",
+    "psycopg[binary]>=3.2",
+    "pypdf>=5.0",
+    "extend-pages>=0.6.7",
+    "extend-slides>=0.6.4",
+    "duke-sheets>=0.1.20",
+]
 
 [project.scripts]
 conclave-seed = "conclave_seed:main"
