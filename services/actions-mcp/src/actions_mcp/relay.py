@@ -60,10 +60,15 @@ def _send_local(row: dict) -> None:
 def _send_ses(row: dict) -> None:
     import boto3
 
-    domain = os.environ["CONCLAVE_EMAIL_DOMAIN"]
+    domain = os.environ.get("CONCLAVE_EMAIL_DOMAIN", "").strip()
+    sender = os.environ.get("CONCLAVE_EMAIL_FROM", "").strip()
+    if not domain or domain == "example.com" or not sender or sender.endswith("@example.com"):
+        raise RuntimeError(
+            "CONCLAVE_EMAIL_DOMAIN and CONCLAVE_EMAIL_FROM must be configured to real domains for SES relay mode"
+        )
     p = row["payload"]
     boto3.client("sesv2").send_email(
-        FromEmailAddress=os.environ["CONCLAVE_EMAIL_FROM"],
+        FromEmailAddress=sender,
         Destination={"ToAddresses": [f"{u}@{domain}" for u in p["to"]]},
         Content={"Simple": {"Subject": {"Data": p["subject"]}, "Body": {"Text": {"Data": p["body"]}}}},
     )

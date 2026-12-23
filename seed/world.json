@@ -19,7 +19,7 @@
       "division_id": "credit",
       "display_name": "Credit Division",
       "group_ids": ["research", "credit"],
-      "enabled_tools": ["store1.*", "docs.*", "crm.*", "sandbox.*", "actions.email_send"],
+      "enabled_tools": ["store1.*", "docs.*", "room_files.*", "skills.load", "crm.*", "sandbox.*", "actions.email_send"],
       "label_mode": "per_person",
       "max_concurrent_tasks_per_room": 4
     },
@@ -27,7 +27,7 @@
       "division_id": "equities",
       "display_name": "Equities Division",
       "group_ids": ["research", "equities"],
-      "enabled_tools": ["store1.*", "docs.*", "sandbox.*", "actions.email_send"],
+      "enabled_tools": ["store1.*", "docs.*", "room_files.*", "skills.load", "sandbox.*", "actions.email_send"],
       "label_mode": "per_person",
       "max_concurrent_tasks_per_room": 6
     }
