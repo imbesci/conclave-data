@@ -578,3 +578,39 @@ async def test_crm_change_watcher_persists_across_restarts_and_deduplicates_repl
     evs2 = [e for e in _core_events(before2) if e["ref_id"] == n1["id"]]
     assert len(evs2) == 1
 
+
+
+@pytest.mark.asyncio
+async def test_a18_a_bulk_load_is_passed_on_in_one_round_and_old_rows_go(core, stack):
+    """One round takes every waiting batch; rows passed on over two weeks ago are removed, others never."""
+    from docs_mcp.changes import prune_changes as prune_docs
+    from store1_mcp.changes import prune_changes as prune_store1
+
+    tag = uuid.uuid4().hex[:6]
+    lid = core.post(f"{stack['policy'].url}/v1/labels:intern", json={"all_of": ["credit"], "any_of": []}).json()["label_id"]
+    admin, reader = f"{BASE}/{PREFIX}_store1", os.environ["STORE1_URL"]
+    client, consumer = CoreClient("store1-mcp"), f"bulk_{tag}"
+    await poll_store1_changes(client, reader, consumer=consumer)
+    try:
+        with psycopg.connect(admin, autocommit=True) as conn:
+            conn.execute(
+                """insert into record (record_id, kind, title, body, label_id)
+                   select 'bulk-' || %s || '-' || n, 'exposure', 'Bulk', '{}', %s from generate_series(1, 25) n""",
+                (tag, lid),
+            )
+            assert await poll_store1_changes(client, reader, consumer=consumer, limit=10) == 25
+
+            count = "select count(*) from record_change_log where record_id like %s"
+            mine = (f"bulk-{tag}-%",)
+            assert await prune_store1(reader) == 0 and conn.execute(count, mine).fetchone()[0] == 25
+            conn.execute("update record_change_log set changed_at = now() - interval '15 days' where record_id like %s", mine)
+            conn.execute("insert into record_change_cursor (consumer, last_seq) values (%s, 0)", (f"behind_{tag}",))
+            assert await prune_store1(reader) == 0  # somebody hasn't read them yet
+            conn.execute("delete from record_change_cursor where last_txid < (select max(last_txid) from record_change_cursor)")
+            await prune_store1(reader)
+            assert conn.execute(count, mine).fetchone()[0] == 0
+        assert await prune_docs(os.environ["DOCS_URL"]) == 0
+    finally:
+        with psycopg.connect(admin, autocommit=True) as conn:
+            conn.execute("delete from record where record_id like %s", (f"bulk-{tag}-%",))
+            conn.execute("delete from record_change_cursor where consumer in (%s, %s)", (consumer, f"behind_{tag}"))

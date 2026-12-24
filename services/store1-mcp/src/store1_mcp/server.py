@@ -295,13 +295,14 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
                     where label_id = any(%(permitted)s::int[])
                       and (%(q)s = '' or tsv @@ websearch_to_tsquery('english', %(q)s))
                       and (%(kind)s::text is null or kind = %(kind)s)
-                    order by record_id limit 5000
+                    order by record_id limit 5001
                     """,
                     {"permitted": list(call.permitted), "q": query.strip(), "kind": kind},
                 )
             ).fetchall()
         if not rows:
             return text_result("nothing matched", is_error=True)
+        more, rows = len(rows) > 5000, rows[:5000]
         fields = sorted({k for r in rows for k in r["body"]})
         buf = io.StringIO()
         writer = csv.writer(buf)
@@ -319,7 +320,8 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
         )
         return await labeled_result(
             call, core, SERVER, [], extra_label_ids=label_ids, artifact_ids=[artifact_id],
-            summary=f"exported {len(rows)} rows to {artifact_id}",
+            summary=f"exported {len(rows)} rows to {artifact_id}"
+            + (" (more records match; only the first 5,000 are in the file, so narrow the search for the rest)" if more else ""),
             payload=[{"artifact_id": artifact_id, "rows": len(rows), "columns": ["record_id", "kind", "title", *fields]}],
         )
 

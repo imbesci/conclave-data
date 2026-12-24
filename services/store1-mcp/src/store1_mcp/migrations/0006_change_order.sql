@@ -18,3 +18,23 @@ create table if not exists crm_change_cursor (
   updated_at  timestamptz not null default now()
 );
 grant select, insert, update on crm_change_cursor to {reader};
+
+-- Rows every consumer has passed are kept for two weeks, then removed in small batches. The service may only call this.
+create or replace function store1_prune_change_log() returns int
+language sql
+security definer
+set search_path = public, pg_temp
+as $$
+  with gone as (
+    delete from record_change_log where seq in (
+      select seq from record_change_log
+      where changed_at < now() - interval '14 days'
+        and (txid, seq) <= (select last_txid, last_seq from record_change_cursor order by last_txid, last_seq limit 1)
+      order by changed_at limit 5000
+    )
+    returning 1
+  )
+  select count(*)::int from gone;
+$$;
+revoke all on function store1_prune_change_log() from public;
+grant execute on function store1_prune_change_log() to {reader};

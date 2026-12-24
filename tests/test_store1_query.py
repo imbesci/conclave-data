@@ -1272,3 +1272,25 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
 
 
 
+
+
+async def test_a19_a_cut_result_says_that_there_is_more(core, stack, shared_room, new_task):
+    """A19: 1 of several issuers must never pass for all of them. A20: a number too large is a plain message."""
+    ask = {
+        "kind": "exposure",
+        "measures": [{"name": "exp", "op": "sum", "field": "exposure"}],
+        "group_by": ["issuer"],
+    }
+    whole = await _call(core, stack, new_task(shared_room, "ana"), ask)
+    groups = len(_body(whole)["items"])
+    assert groups > 1 and "there are more" not in _text(whole)
+    exact = await _call(core, stack, new_task(shared_room, "ana"), {**ask, "limit": groups})
+    assert len(_body(exact)["items"]) == groups and "there are more" not in _text(exact)
+    cut = await _call(core, stack, new_task(shared_room, "ana"), {**ask, "limit": groups - 1})
+    assert len(_body(cut)["items"]) == groups - 1
+    assert f"Only the first {groups - 1} rows are shown; there are more" in _text(cut)
+
+    from store1_mcp.query_engine import QueryError, parse_spec
+
+    with pytest.raises(QueryError, match="too large"):
+        parse_spec({**ask, "filters": [{"field": "exposure", "op": "gt", "value": 10**400}]})

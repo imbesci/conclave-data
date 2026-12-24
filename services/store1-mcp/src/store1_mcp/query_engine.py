@@ -169,7 +169,10 @@ def _parse_date(raw: Any, label: str) -> dt.date:
 def _parse_number(raw: Any, label: str) -> float:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise QueryError(f"{label} must be a number")
-    val = float(raw)
+    try:
+        val = float(raw)
+    except OverflowError:
+        raise QueryError(f"{label} is too large") from None
     if not math.isfinite(val):
         raise QueryError(f"{label} must be a finite number")
     return val
@@ -615,7 +618,7 @@ def _aggregate_block(
 
 def build_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str, dict[str, Any]]:
     """Build ``(data_sql, labels_sql, params)`` for ``spec``."""
-    params: dict[str, Any] = {"permitted": list(permitted), "kind": spec.kind, "limit": spec.limit}
+    params: dict[str, Any] = {"permitted": list(permitted), "kind": spec.kind, "limit": spec.limit + 1}  # one more, to know whether that is all
 
     if spec.compare_to:
         cur_cte, cur_taint, _ = _base_cte_sql(spec, params, as_of_override=spec.as_of, cte_prefix="cur_")
@@ -849,8 +852,11 @@ async def execute_query(conn, spec: QuerySpec, permitted: list[int]) -> dict[str
     lbl_row = await (await conn.execute(labels_sql, params)).fetchone()
     contributing = sorted({int(x) for x in (lbl_row["label_ids"] if lbl_row else []) if x is not None})
     raw_rows = await (await conn.execute(data_sql, params)).fetchall()
-    rows = [{k: _clean_num(v) for k, v in dict(r).items()} for r in raw_rows]
+    more = len(raw_rows) > spec.limit
+    rows = [{k: _clean_num(v) for k, v in dict(r).items()} for r in raw_rows[: spec.limit]]
     title, plain = plain_description(spec)
+    if more:
+        plain += f" Only the first {spec.limit} rows are shown; there are more, so don't add them up or call them all."
     cols = output_columns(spec)
     ref = query_ref(spec)
     evidence: dict[str, Any] = {
@@ -860,6 +866,7 @@ async def execute_query(conn, spec: QuerySpec, permitted: list[int]) -> dict[str
         "sql": data_sql,
         "columns": cols,
         "rows": rows,
+        **({"truncated": True} if more else {}),
         **({"as_of": spec.as_of} if spec.as_of else {}),
         **({"compare_to": spec.compare_to} if spec.compare_to else {}),
         **({"series_by": spec.series_by} if spec.series_by else {}),
