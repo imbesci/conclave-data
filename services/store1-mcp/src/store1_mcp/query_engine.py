@@ -277,15 +277,21 @@ def parse_spec(raw: dict[str, Any]) -> QuerySpec:
         if s_m not in measure_names:
             raise QueryError(f"share_of_total: unknown measure {s_m!r}")
         col = f"{s_m}_share"
-        if col in measure_names or col in ratio_names or col in reserved:
-            raise QueryError(f"share_of_total: name collision on {col!r}")
+        if col in share_names or col in measure_names or col in ratio_names or col in reserved:
+            raise QueryError(f"share_of_total: duplicate or colliding column {col!r}")
         share_names.add(col)
 
     computed_cols = measure_names | ratio_names | share_names
-    having_cols = set(computed_cols)
+    compare_cols: set[str] = set()
     if spec.compare_to:
+        existing_cols = reserved | computed_cols
         for base in measure_names | ratio_names:
-            having_cols |= {f"{base}_prior", f"{base}_change", f"{base}_pct_change"}
+            for suffix in ("_prior", "_change", "_pct_change"):
+                gen = f"{base}{suffix}"
+                if gen in existing_cols or gen in compare_cols:
+                    raise QueryError(f"compare_to: column name collision on {gen!r}")
+                compare_cols.add(gen)
+    having_cols = computed_cols | compare_cols
     for h in spec.having:
         if h.measure not in having_cols:
             raise QueryError(f"having: unknown measure/ratio/share {h.measure!r}; available: {sorted(having_cols)}")
@@ -298,10 +304,7 @@ def parse_spec(raw: dict[str, Any]) -> QuerySpec:
         else:
             _parse_number(h.value, f"having {h.measure}")
 
-    valid_sort = set(seen_groups) | computed_cols | ({"period"} if spec.series_by else set())
-    if spec.compare_to:
-        for base in measure_names | ratio_names:
-            valid_sort |= {f"{base}_prior", f"{base}_change", f"{base}_pct_change"}
+    valid_sort = set(seen_groups) | computed_cols | compare_cols | ({"period"} if spec.series_by else set())
     for s in spec.sort_by:
         if s.field not in valid_sort:
             raise QueryError(f"sort_by: unknown field {s.field!r}; available: {sorted(valid_sort)}")
@@ -428,28 +431,38 @@ def _base_cte_sql(
 
     if spec.series_by:
         grain = spec.series_by  # allow-listed literal: day | month | quarter
-        date_bounds = []
-        if spec.start_date:
-            params[f"{p}start_date"] = _parse_date(spec.start_date, "start_date")
-            date_bounds.append(f"and as_of >= %({p}start_date)s")
+        period_span = {"day": "1 day", "month": "1 month", "quarter": "3 months"}[grain]
+        end_bound = ""
         if spec.end_date:
             params[f"{p}end_date"] = _parse_date(spec.end_date, "end_date")
-            date_bounds.append(f"and as_of <= %({p}end_date)s")
-        bounds_sql = " ".join(date_bounds)
+            end_bound = f"and as_of <= %({p}end_date)s"
+        start_bound = ""
+        if spec.start_date:
+            params[f"{p}start_date"] = _parse_date(spec.start_date, "start_date")
+            start_bound = f"and as_of >= %({p}start_date)s"
+        # Carry forward each record's latest visible snapshot as of every period end so series_by agrees
+        # with as_of(period_end) even when a record had no new snapshot during that period.
         cte = f"""
         {p}visible as (
-          select record_id, as_of, kind, title, body, label_id,
-                 date_trunc('{grain}', as_of::timestamp)::date as period
+          select record_id, as_of, kind, title, body, label_id
           from record_history
           where label_id = any(%(permitted)s::int[])
             and kind = %(kind)s
-            {bounds_sql}
+            {end_bound}
+        ),
+        {p}periods as (
+          select distinct
+                 date_trunc('{grain}', as_of::timestamp)::date as period,
+                 (date_trunc('{grain}', as_of::timestamp) + interval '{period_span}' - interval '1 day')::date as period_end
+          from {p}visible
+          where true {start_bound}
         ),
         {p}snap as (
-          select distinct on (record_id, period)
-                 record_id, as_of, kind, title, body, label_id, period
-          from {p}visible
-          order by record_id, period, as_of desc
+          select distinct on (p.period, v.record_id)
+                 v.record_id, v.as_of, v.kind, v.title, v.body, v.label_id, p.period
+          from {p}periods p
+          join {p}visible v on v.as_of <= p.period_end
+          order by p.period, v.record_id, v.as_of desc
         ),
         {p}base as (
           select * from {p}snap where true {user_where}
@@ -576,11 +589,15 @@ def build_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str, dict[str
         )"""
             from_clause = "from compare_keys k left join cur_enriched c on true left join pri_enriched p on true"
             sel_parts = []
+        additive_names = {m.name for m in spec.measures if m.op in ("sum", "count", "count_distinct")}
         metric_names = [m.name for m in spec.measures] + [r.name for r in spec.ratios]
         for col in metric_names:
             sel_parts.append(f'c."{col}" as "{col}"')
             sel_parts.append(f'p."{col}" as "{col}_prior"')
-            sel_parts.append(f'(coalesce(c."{col}"::numeric, 0) - coalesce(p."{col}"::numeric, 0)) as "{col}_change"')
+            if col in additive_names:
+                sel_parts.append(f'(coalesce(c."{col}"::numeric, 0) - coalesce(p."{col}"::numeric, 0)) as "{col}_change"')
+            else:
+                sel_parts.append(f'(c."{col}"::numeric - p."{col}"::numeric) as "{col}_change"')
             sel_parts.append(
                 f'((c."{col}"::numeric - p."{col}"::numeric) / nullif(abs(p."{col}"::numeric), 0)) as "{col}_pct_change"'
             )

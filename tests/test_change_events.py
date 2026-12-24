@@ -343,3 +343,238 @@ async def test_data_events_wake_only_authorized_monitors(stack, core):
     finally:
         with psycopg.connect(f"{BASE}/{PREFIX}_docs", autocommit=True) as conn:
             conn.execute("delete from document where doc_id = %s", (doc_id,))
+
+
+@pytest.mark.asyncio
+async def test_store1_change_poller_handles_slow_concurrent_transaction(core, stack):
+    """Commit-ordered polling (txid < pg_snapshot_xmin) must never skip a slower concurrent writer."""
+    tag = uuid.uuid4().hex[:6]
+    credit_lid = core.post(
+        f"{stack['policy'].url}/v1/labels:intern", json={"all_of": ["credit"], "any_of": []}
+    ).json()["label_id"]
+
+    core_client = CoreClient("store1-mcp")
+    store1_admin_url = f"{BASE}/{PREFIX}_store1"
+    store1_reader_url = os.environ["STORE1_URL"]
+    consumer = f"test_s1_{tag}"
+    await poll_store1_changes(core_client, store1_reader_url, consumer=consumer)
+    before_ev = _max_event_id()
+
+    slow_rec, fast_rec = f"rec-slow-{tag}", f"rec-fast-{tag}"
+    try:
+        with psycopg.connect(store1_admin_url) as slow, psycopg.connect(store1_admin_url) as fast:
+            slow.execute(
+                "insert into record (record_id, kind, title, body, label_id) values (%s, 'exposure', 'Slow', '{}', %s)",
+                (slow_rec, credit_lid),
+            )
+            fast.execute(
+                "insert into record (record_id, kind, title, body, label_id) values (%s, 'exposure', 'Fast', '{}', %s)",
+                (fast_rec, credit_lid),
+            )
+            fast.commit()
+
+            # Poller runs while `slow` is still uncommitted: must hold back behind xmin rather than skipping `slow`.
+            await poll_store1_changes(core_client, store1_reader_url, consumer=consumer)
+
+            slow.commit()
+            await poll_store1_changes(core_client, store1_reader_url, consumer=consumer)
+
+        seen_store1 = {e["ref_id"] for e in _core_events(before_ev) if e["kind"] == "data.changed"}
+        assert {slow_rec, fast_rec} <= seen_store1
+        # A subsequent poll emits nothing again.
+        assert await poll_store1_changes(core_client, store1_reader_url, consumer=consumer) == 0
+    finally:
+        with psycopg.connect(store1_admin_url, autocommit=True) as conn:
+            conn.execute("delete from record where record_id = any(%s)", ([slow_rec, fast_rec],))
+
+
+@pytest.mark.asyncio
+async def test_docs_change_poller_handles_slow_concurrent_transaction(core, stack):
+    """Commit-ordered polling for docs must never skip a slower concurrent document insert."""
+    tag = uuid.uuid4().hex[:6]
+    credit_lid = core.post(
+        f"{stack['policy'].url}/v1/labels:intern", json={"all_of": ["credit"], "any_of": []}
+    ).json()["label_id"]
+
+    core_client = CoreClient("docs-mcp")
+    docs_admin_url = f"{BASE}/{PREFIX}_docs"
+    docs_reader_url = os.environ["DOCS_URL"]
+    consumer = f"test_docs_{tag}"
+    await poll_docs_changes(core_client, docs_reader_url, consumer=consumer)
+    before_ev = _max_event_id()
+
+    slow_doc, fast_doc = f"doc-slow-{tag}", f"doc-fast-{tag}"
+    try:
+        with psycopg.connect(docs_admin_url) as slow, psycopg.connect(docs_admin_url) as fast:
+            slow.execute(
+                "insert into document (doc_id, title, source, label_id) values (%s, 'Slow doc', 'research', %s)",
+                (slow_doc, credit_lid),
+            )
+            fast.execute(
+                "insert into document (doc_id, title, source, label_id) values (%s, 'Fast doc', 'research', %s)",
+                (fast_doc, credit_lid),
+            )
+            fast.commit()
+
+            await poll_docs_changes(core_client, docs_reader_url, consumer=consumer)
+
+            slow.commit()
+            await poll_docs_changes(core_client, docs_reader_url, consumer=consumer)
+
+        seen_docs = {e["ref_id"] for e in _core_events(before_ev) if e["kind"] == "document.added"}
+        assert {slow_doc, fast_doc} <= seen_docs
+        assert await poll_docs_changes(core_client, docs_reader_url, consumer=consumer) == 0
+    finally:
+        with psycopg.connect(docs_admin_url, autocommit=True) as conn:
+            conn.execute("delete from document where doc_id = any(%s)", ([slow_doc, fast_doc],))
+
+
+@pytest.mark.asyncio
+async def test_change_log_upgrade_drains_existing_rows_without_skip_or_duplicate(core, stack):
+    """Upgrading pre-txid store1/docs change logs must emit pending rows and never re-emit already-seen rows."""
+    from importlib import resources
+
+    from conclave_mcp_kit.migrate import apply_migrations
+
+    tag = uuid.uuid4().hex[:6]
+    credit_lid = core.post(
+        f"{stack['policy'].url}/v1/labels:intern", json={"all_of": ["credit"], "any_of": []}
+    ).json()["label_id"]
+    host = BASE.split("@", 1)[-1]
+    s1_db, d_db = f"{PREFIX}_upg_s1_{tag}", f"{PREFIX}_upg_docs_{tag}"
+
+    def _apply_upto(db_url: str, pkg: str, stop_before: str) -> None:
+        files = sorted(
+            (f for f in resources.files(pkg).joinpath("migrations").iterdir() if f.name.endswith(".sql")),
+            key=lambda f: f.name,
+        )
+        with psycopg.connect(db_url, autocommit=True) as conn:
+            conn.execute("create table if not exists schema_migration (name text primary key, applied_at timestamptz default now())")
+            for f in files:
+                if f.name >= stop_before:
+                    break
+                sql = f.read_text().replace("{reader}", "conclave_mcp_reader").replace("{ingest}", "conclave_ingest")
+                with conn.transaction():
+                    conn.execute(sql)
+                    conn.execute("insert into schema_migration (name) values (%s)", (f.name,))
+
+    try:
+        with psycopg.connect(f"{BASE}/postgres", autocommit=True) as admin:
+            admin.execute(f"create database {s1_db}")
+            admin.execute(f"create database {d_db}")
+        s1_admin, d_admin = f"{BASE}/{s1_db}", f"{BASE}/{d_db}"
+        s1_reader = f"postgresql://conclave_mcp_reader@{host}/{s1_db}"
+        d_reader = f"postgresql://conclave_mcp_reader@{host}/{d_db}"
+
+        # 1. Apply pre-upgrade migrations only (before 0006 / 0005 txid migration).
+        _apply_upto(s1_admin, "store1_mcp", "0006_")
+        _apply_upto(d_admin, "docs_mcp", "0005_")
+
+        # 2. Populate pre-upgrade rows: row 1 already handled by cursor, row 2 still pending!
+        with psycopg.connect(s1_admin, autocommit=True) as conn:
+            conn.execute(
+                "insert into record (record_id, kind, title, body, label_id) values (%s, 'exposure', 'Done', '{}', %s)",
+                (f"rec-done-{tag}", credit_lid),
+            )
+            done_seq = conn.execute("select max(seq) from record_change_log").fetchone()[0]
+            conn.execute(
+                "insert into record_change_cursor (consumer, last_seq) values (%s, %s)",
+                (f"upg-s1-{tag}", done_seq),
+            )
+            conn.execute(
+                "insert into record (record_id, kind, title, body, label_id) values (%s, 'exposure', 'Pending', '{}', %s)",
+                (f"rec-pending-{tag}", credit_lid),
+            )
+
+        with psycopg.connect(d_admin, autocommit=True) as conn:
+            conn.execute(
+                "insert into document (doc_id, title, source, label_id) values (%s, 'Done', 'research', %s)",
+                (f"doc-done-{tag}", credit_lid),
+            )
+            done_dseq = conn.execute("select max(seq) from document_change_log").fetchone()[0]
+            conn.execute(
+                "insert into document_change_cursor (consumer, last_seq) values (%s, %s)",
+                (f"upg-docs-{tag}", done_dseq),
+            )
+            conn.execute(
+                "insert into document (doc_id, title, source, label_id) values (%s, 'Pending', 'research', %s)",
+                (f"doc-pending-{tag}", credit_lid),
+            )
+
+        # 3. Run normal upgrade migrations + insert post-upgrade rows.
+        assert apply_migrations(s1_admin, "store1_mcp") == ["0006_fix_sandbox_change_order.sql"]
+        assert apply_migrations(d_admin, "docs_mcp") == ["0005_fix_sandbox_change_order.sql"]
+
+        with psycopg.connect(s1_admin, autocommit=True) as conn:
+            conn.execute(
+                "insert into record (record_id, kind, title, body, label_id) values (%s, 'exposure', 'After', '{}', %s)",
+                (f"rec-after-{tag}", credit_lid),
+            )
+        with psycopg.connect(d_admin, autocommit=True) as conn:
+            conn.execute(
+                "insert into document (doc_id, title, source, label_id) values (%s, 'After', 'research', %s)",
+                (f"doc-after-{tag}", credit_lid),
+            )
+
+        # 4. Poll with the pre-upgrade consumers: pending + after are emitted once; done is NEVER sent twice!
+        before = _max_event_id()
+        s1_core = CoreClient("store1", session_url=stack["session"].url, policy_url=stack["policy"].url)
+        docs_core = CoreClient("docs", session_url=stack["session"].url, policy_url=stack["policy"].url)
+        assert await poll_store1_changes(s1_core, s1_reader, consumer=f"upg-s1-{tag}") == 2
+        assert await poll_docs_changes(docs_core, d_reader, consumer=f"upg-docs-{tag}") == 2
+        assert await poll_store1_changes(s1_core, s1_reader, consumer=f"upg-s1-{tag}") == 0
+        assert await poll_docs_changes(docs_core, d_reader, consumer=f"upg-docs-{tag}") == 0
+
+        evs = _core_events(before)
+        s1_refs = [e["ref_id"] for e in evs if e["kind"] == "data.changed"]
+        d_refs = [e["ref_id"] for e in evs if e["kind"] == "document.added"]
+        assert s1_refs == [f"rec-pending-{tag}", f"rec-after-{tag}"]
+        assert d_refs == [f"doc-pending-{tag}", f"doc-after-{tag}"]
+    finally:
+        with psycopg.connect(f"{BASE}/postgres", autocommit=True) as admin:
+            admin.execute(f"drop database if exists {s1_db} with (force)")
+            admin.execute(f"drop database if exists {d_db} with (force)")
+
+
+@pytest.mark.asyncio
+async def test_crm_change_watcher_persists_across_restarts_and_deduplicates_replicas(stack, tmp_path, monkeypatch):
+    """CRM watcher persists seen digests in Postgres so restarts catch downtime edits and two replicas never double-emit."""
+    import asyncio
+
+    tag = uuid.uuid4().hex[:6]
+    consumer = f"crm-persist-{tag}"
+    crm_file = tmp_path / "crm.json"
+    n1 = {"id": f"crm-r1-{tag}", "client": "Northwind", "title": "Init", "date": "2026-10-01", "body": "v1", "groups": ["credit"]}
+    crm_file.write_text(json.dumps({"notes": [n1]}))
+    monkeypatch.setenv("CRM_DATA", str(crm_file))
+
+    crm_client = CrmClient(base=stack["crm-mock"].url)
+    crm_core = CoreClient("crm", session_url=stack["session"].url, policy_url=stack["policy"].url)
+
+    # Replica 1 takes the initial baseline, then stops (simulating restart).
+    w1 = CrmChangeWatcher(crm_core, crm_client, consumer=consumer)
+    assert await w1.poll() == 0
+
+    # Edit happens while no watcher is running; brand-new watcher instance starts up and MUST catch it.
+    before = _max_event_id()
+    n1_v2 = {**n1, "body": "v2 during restart"}
+    n2 = {"id": f"crm-r2-{tag}", "client": "Northwind", "title": "New", "date": "2026-12-01", "body": "new", "groups": ["credit"]}
+    crm_file.write_text(json.dumps({"notes": [n1_v2, n2]}))
+
+    w2 = CrmChangeWatcher(crm_core, crm_client, consumer=consumer)
+    assert await w2.poll() == 2
+    evs = [e for e in _core_events(before) if e["ref_id"] in (n1["id"], n2["id"])]
+    by_ref = {e["ref_id"]: e["payload"]["op"] for e in evs}
+    assert by_ref == {n1["id"]: "changed", n2["id"]: "added"}
+
+    # Two replicas polling concurrently on a fresh edit must emit exactly once total (never twice).
+    before2 = _max_event_id()
+    crm_file.write_text(json.dumps({"notes": [{**n1_v2, "body": "v3 concurrent"}, n2]}))
+    rep_a = CrmChangeWatcher(crm_core, crm_client, consumer=consumer)
+    rep_b = CrmChangeWatcher(crm_core, crm_client, consumer=consumer)
+    counts = await asyncio.gather(rep_a.poll(), rep_b.poll())
+    assert sum(counts) == 1
+    assert await rep_a.poll() == 0 and await rep_b.poll() == 0
+    evs2 = [e for e in _core_events(before2) if e["ref_id"] == n1["id"]]
+    assert len(evs2) == 1
+

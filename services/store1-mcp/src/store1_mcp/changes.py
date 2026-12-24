@@ -30,17 +30,25 @@ async def poll_changes(
     conn = await connect(url, application_name="store1-change-watcher")
     try:
         async with conn.transaction():
+            xmin = (
+                await (await conn.execute("select pg_snapshot_xmin(pg_current_snapshot())::text as x")).fetchone()
+            )["x"]
             await conn.execute(
                 """
-                insert into record_change_cursor (consumer, last_seq)
-                values (%s, coalesce((select max(seq) from record_change_log), 0))
+                insert into record_change_cursor (consumer, last_txid, last_seq)
+                values (%s, %s::xid8, 0)
                 on conflict (consumer) do nothing
                 """,
-                (consumer,),
+                (consumer, xmin),
             )
             cur = await (
                 await conn.execute(
-                    "select last_seq from record_change_cursor where consumer = %s for update skip locked",
+                    """
+                    select last_txid::text as last_txid, last_seq
+                    from record_change_cursor
+                    where consumer = %s
+                    for update skip locked
+                    """,
                     (consumer,),
                 )
             ).fetchone()
@@ -49,13 +57,13 @@ async def poll_changes(
             rows = await (
                 await conn.execute(
                     """
-                    select seq, record_id, kind, label_id, op
+                    select txid::text as txid, seq, record_id, kind, label_id, op
                     from record_change_log
-                    where seq > %s
-                    order by seq
+                    where (txid, seq) > (%s::xid8, %s) and txid < %s::xid8
+                    order by txid, seq
                     limit %s
                     """,
-                    (cur["last_seq"], limit),
+                    (cur["last_txid"], cur["last_seq"], xmin, limit),
                 )
             ).fetchall()
             if not rows:
@@ -78,8 +86,12 @@ async def poll_changes(
             ]
             recorded = await core.emit_events(events)
             await conn.execute(
-                "update record_change_cursor set last_seq = %s, updated_at = now() where consumer = %s",
-                (rows[-1]["seq"], consumer),
+                """
+                update record_change_cursor
+                set last_txid = %s::xid8, last_seq = %s, updated_at = now()
+                where consumer = %s
+                """,
+                (rows[-1]["txid"], rows[-1]["seq"], consumer),
             )
             return recorded
     finally:
