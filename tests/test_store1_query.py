@@ -578,3 +578,85 @@ async def test_query_collisions_null_ratio_change_and_timeout(core, stack, new_t
     )
     assert timed.is_error and "timed out" in _text(timed).lower()
 
+
+async def test_store1_export_escapes_csv_formulas_and_preserves_numbers(core, stack, shared_room, new_task):
+    """store1.export neutralizes spreadsheet formulas (including after leading spaces and leading tabs/newlines)
+    while leaving real numbers (including negative ones) unescaped."""
+    import csv
+    import io
+    import uuid
+
+    import httpx
+    import psycopg
+    from conclave_mcp_kit import ArtifactStore
+    from mcp import Client
+    from mcp.client.streamable_http import streamable_http_client
+
+    from tests.conftest import BASE, PREFIX
+
+    tag = uuid.uuid4().hex[:6]
+    rec_id = f"rec-csv-{tag}"
+    credit_lid = core.post(
+        f"{stack['policy'].url}/v1/labels:intern", json={"all_of": ["credit"], "any_of": []}
+    ).json()["label_id"]
+
+    body = {
+        "issuer": f"CsvGuardCo-{tag}",
+        "lead_space_eq": " =1+1",
+        "lead_space_plus": "  +SUM(A1:A2)",
+        "lead_space_minus": " -1+1",
+        "lead_space_at": "  @SUM(1,2)",
+        "tab_val": "\tplain",
+        "lf_val": "\nplain",
+        "cr_val": "\rplain",
+        "minus_expr": "-1+1",
+        "neg_int": -42,
+        "neg_float": -3.14,
+        "neg_str": "-99.5",
+        "pos_int": 100,
+        " =bad_col": "ok",
+    }
+    try:
+        with psycopg.connect(f"{BASE}/{PREFIX}_store1", autocommit=True) as admin:
+            admin.execute(
+                """insert into record (record_id, kind, title, body, acg_all_of, acg_any_of, label_id)
+                   values (%s, 'exposure', %s, %s::jsonb, '{credit}', '{}', %s)""",
+                (rec_id, f"=HYPERLINK(\"http://evil/{tag}\")", json.dumps(body), credit_lid),
+            )
+        t = new_task(shared_room, "ana")
+        tok = core.post(
+            f"{stack['broker'].url}/v1/task-tokens", json={"task_id": t, "tool": "store1.export"}
+        ).json()["token"]
+        async with (
+            httpx.AsyncClient(headers={"Authorization": f"Bearer {tok}"}, timeout=30) as http,
+            Client(streamable_http_client(f"{stack['store1'].url}/mcp", http_client=http)) as cli,
+        ):
+            res = await cli.call_tool("export", {"query": f"CsvGuardCo-{tag}", "kind": "exposure"})
+        assert not res.is_error, _text(res)
+        art_id = _body(res)["items"][0]["artifact_id"]
+        art = core.get(f"{stack['session'].url}/v1/artifacts/{art_id}").json()
+        raw_csv = (await ArtifactStore().get(art["uri"])).decode("utf-8")
+
+        rows = list(csv.reader(io.StringIO(raw_csv)))
+        assert len(rows) == 2
+        headers, values = rows[0], rows[1]
+        assert "' =bad_col" in headers
+        row_map = dict(zip(headers, values, strict=True))
+        assert row_map["title"].startswith("'=")
+        assert row_map["lead_space_eq"] == "' =1+1"
+        assert row_map["lead_space_plus"] == "'  +SUM(A1:A2)"
+        assert row_map["lead_space_minus"] == "' -1+1"
+        assert row_map["lead_space_at"] == "'  @SUM(1,2)"
+        assert row_map["tab_val"] == "'\tplain"
+        assert row_map["lf_val"] == "'\nplain"
+        assert row_map["cr_val"] == "'\rplain"
+        assert row_map["minus_expr"] == "'-1+1"
+        assert row_map["neg_int"] == "-42"
+        assert row_map["neg_float"] == "-3.14"
+        assert row_map["neg_str"] == "-99.5"
+        assert row_map["pos_int"] == "100"
+    finally:
+        with psycopg.connect(f"{BASE}/{PREFIX}_store1", autocommit=True) as admin:
+            admin.execute("delete from record where record_id = %s", (rec_id,))
+
+
