@@ -88,4 +88,4 @@ The image is built from the folder holding both repos (`docker build -f conclave
 the shared contracts come from conclave-core. The Helm chart runs a pre-upgrade migration Job as the store
 admin, then the servers as `conclave_mcp_reader` and `conclave_actions_writer` signing in with RDS IAM tokens. The
 pod's role grants `rds-db:connect` for those users only, S3 access to the artifact bucket, Bedrock for
-embeddings and SES for the relay. CI needs a `CONCLAVE_REPOS_TOKEN` secret that can read conclave-core.
+embeddings and SES for the relay. CI needs a `CONCLAVE_REPOS_TOKEN` secret only if conclave-core is private.
