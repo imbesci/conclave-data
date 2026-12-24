@@ -6,6 +6,8 @@ sending anything twice. Before every send, the relay re-verifies fail-closed:
   2. Epoch non-revocation & task non-cancellation (eliminating enqueue-to-send TOCTOU).
   3. Live IFC flow_allowed check against recipients for the row's label_ids.
   4. Live DLP scan against credential patterns & platform export_deny_regex.
+  5. Core still has this exact payload as approved and, where the room or the firm asks for it, as checked against
+     its sources.
 Transient delivery errors retry with bounded exponential backoff up to MAX_RELAY_ATTEMPTS before failing.
 """
 
@@ -22,7 +24,7 @@ import httpx
 from conclave_contracts import tool_matches
 from conclave_mcp_kit.stores import connect_sync
 
-from .server import outbox_url, scan_outbound_dlp
+from .server import digest, outbox_url, scan_outbound_dlp
 
 MAX_RELAY_ATTEMPTS = int(os.environ.get("CONCLAVE_RELAY_MAX_ATTEMPTS", "5"))
 _KIND_TO_TOOL = {"email": "actions.email_send"}
@@ -103,6 +105,20 @@ def _reverify_send_allowed(row: dict, cfg: dict) -> str | None:
             r_ep.raise_for_status()
             if r_ep.json().get("end_reason") == "revocation":
                 return "blocked: originating epoch ended by an entitlement revocation"
+
+    if session_url:
+        r_check = httpx.get(
+            f"{session_url}/v1/approvals/{row['approval_id']}/send-check",
+            headers=headers,
+            params={"args_digest": digest(payload)},
+            timeout=5,
+        )
+        if r_check.status_code == 404:
+            return "blocked: this was not approved"
+        r_check.raise_for_status()
+        verdict = r_check.json()
+        if verdict.get("allowed") is not True:
+            return str(verdict.get("reason") or "blocked: the content has not passed its check")
 
     recipients = payload.get("to") if isinstance(payload, dict) else None
     if policy_url and isinstance(recipients, list) and recipients:
