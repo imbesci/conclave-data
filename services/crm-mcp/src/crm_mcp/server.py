@@ -104,6 +104,12 @@ class CrmClient:
             r.raise_for_status()
             return r.json()
 
+    async def list_changes(self) -> list[dict]:
+        async with self._client() as c:
+            r = await c.get(f"{self.base}/api/changes")
+            r.raise_for_status()
+            return list(r.json().get("notes") or [])
+
 
 def _format_note(n: dict, lid: int) -> dict:
     return {
@@ -209,4 +215,12 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
 
 
 def main() -> None:
-    serve(create(), 8203)
+    from .changes import start_change_watcher
+
+    core = CoreClient(SERVER)
+    crm = CrmClient()
+    stop = start_change_watcher(core, crm)
+    try:
+        serve(create(core=core, crm=crm), 8203)
+    finally:
+        stop.set()

@@ -6,6 +6,7 @@ service account that is allowed to ask on behalf of any user. That is how many v
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
@@ -52,6 +53,23 @@ def _matches_query(note: dict, words: list[str]) -> bool:
 @app.get("/healthz")
 def healthz() -> dict:
     return {"ok": True}
+
+
+@app.get("/api/changes", dependencies=[Depends(_service)])
+def list_changes() -> dict:
+    """Metadata-only digest list for change detection (never returns note titles or bodies)."""
+    items = []
+    for n in _notes():
+        digest = hashlib.sha256(json.dumps(n, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+        items.append(
+            {
+                "id": n["id"],
+                "digest": digest,
+                "acl": list(n.get("acl") or []),
+                "groups": list(n.get("groups") or []),
+            }
+        )
+    return {"notes": items}
 
 
 @app.get("/api/notes", dependencies=[Depends(_service)])
