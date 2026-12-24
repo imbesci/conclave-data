@@ -299,4 +299,11 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
 
 
 def main() -> None:
-    serve(create(), 8201)
+    from .changes import start_change_watcher
+
+    core = CoreClient(SERVER)
+    stop = start_change_watcher(core, store_url)
+    try:
+        serve(create(core=core), 8201)
+    finally:
+        stop.set()

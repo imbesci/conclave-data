@@ -150,16 +150,33 @@ def _intern(client: httpx.Client, t: Targets, label: dict) -> int:
     return r.json()["label_id"]
 
 
+def _emit_events(client: httpx.Client, t: Targets, events: list[dict]) -> int:
+    """Report newly ingested or modified ids and labels to core's event stream."""
+    recorded = 0
+    for i in range(0, len(events), 500):
+        r = client.post(f"{t.session_url}/v1/events", json={"events": events[i : i + 500]})
+        r.raise_for_status()
+        recorded += int(r.json().get("recorded", 0))
+    return recorded
+
+
 def seed_store1(t: Targets, client: httpx.Client) -> int:
     ensure_database(f"{t.admin_url}/postgres", t.store1_db)
     apply_migrations(t.db(t.store1_db), "store1_mcp")
     raw = json.loads((_seed_dir() / "store1.json").read_text())
     records = raw["records"]
     history = raw.get("history", [])
-    with _ingest_conn(t, t.store1_db) as conn:
+    events: list[dict] = []
+    with _ingest_conn(t, t.store1_db) as conn, conn.transaction():
+        conn.execute("select set_config('conclave.suppress_change_log', '1', true)")
+        existing = {
+            row[0]: (row[1], row[2], row[3], row[4])
+            for row in conn.execute("select record_id, kind, title, body, label_id from record").fetchall()
+        }
         for r in records:
             label_id = _intern(client, t, r["label"])
             as_of = r.get("as_of", "2026-12-31")
+            prev = existing.get(r["record_id"])
             conn.execute(
                 """
                 insert into record (record_id, kind, title, body, acg_all_of, acg_any_of, label_id, as_of)
@@ -197,6 +214,21 @@ def seed_store1(t: Targets, client: httpx.Client) -> int:
                     label_id,
                 ),
             )
+            if prev is None:
+                op = "added"
+            elif prev != (r["kind"], r["title"], r["body"], label_id):
+                op = "changed"
+            else:
+                op = None
+            if op:
+                events.append(
+                    {
+                        "kind": "data.changed",
+                        "ref_id": r["record_id"],
+                        "label_ids": [label_id],
+                        "payload": {"store": "store1", "kind": r["kind"], "op": op},
+                    }
+                )
         for h in history:
             label_id = _intern(client, t, h["label"])
             conn.execute(
@@ -217,6 +249,8 @@ def seed_store1(t: Targets, client: httpx.Client) -> int:
                     label_id,
                 ),
             )
+    if events:
+        _emit_events(client, t, events)
     return len(records)
 
 
@@ -232,7 +266,16 @@ def _upsert_document(
     chunks_with_pages: list[tuple[int | None, str]],
     emb,
     to_pgvector,
-) -> None:
+) -> str | None:
+    prev_doc = conn.execute(
+        "select title, source, uri, label_id from document where doc_id = %s",
+        (doc_id,),
+    ).fetchone()
+    prev_chunks = (
+        conn.execute("select page, text from chunk where doc_id = %s order by ord", (doc_id,)).fetchall()
+        if prev_doc is not None
+        else []
+    )
     conn.execute(
         """
         insert into document (doc_id, title, source, uri, acg_all_of, acg_any_of, label_id)
@@ -243,14 +286,18 @@ def _upsert_document(
         (doc_id, title, source, uri, label.get("all_of", []), label.get("any_of", []), label_id),
     )
     conn.execute("delete from chunk where doc_id = %s", (doc_id,))
-    if not chunks_with_pages:
-        return
-    vectors = emb.embed([f"{title}\n{text}" for _, text in chunks_with_pages])
-    for i, ((page, text), vec) in enumerate(zip(chunks_with_pages, vectors, strict=True)):
-        conn.execute(
-            "insert into chunk (chunk_id, doc_id, ord, page, text, embedding, label_id) values (%s, %s, %s, %s, %s, %s::vector, %s)",
-            (f"{doc_id}#{i}", doc_id, i, page, text, to_pgvector(vec), label_id),
-        )
+    if chunks_with_pages:
+        vectors = emb.embed([f"{title}\n{text}" for _, text in chunks_with_pages])
+        for i, ((page, text), vec) in enumerate(zip(chunks_with_pages, vectors, strict=True)):
+            conn.execute(
+                "insert into chunk (chunk_id, doc_id, ord, page, text, embedding, label_id) values (%s, %s, %s, %s, %s, %s::vector, %s)",
+                (f"{doc_id}#{i}", doc_id, i, page, text, to_pgvector(vec), label_id),
+            )
+    if prev_doc is None:
+        return "document.added"
+    if prev_doc != (title, source, uri, label_id) or list(prev_chunks) != list(chunks_with_pages):
+        return "document.changed"
+    return None
 
 
 def seed_docs(t: Targets, client: httpx.Client) -> int:
@@ -271,13 +318,15 @@ def seed_docs(t: Targets, client: httpx.Client) -> int:
     doc_labels: dict[str, dict] = json.loads(labels_path.read_text()) if labels_path.exists() else {}
 
     count = 0
-    with _ingest_conn(t, t.docs_db) as conn:
+    events: list[dict] = []
+    with _ingest_conn(t, t.docs_db) as conn, conn.transaction():
+        conn.execute("select set_config('conclave.suppress_change_log', '1', true)")
         for f in md_files:
             meta, body = _front_matter(f.read_text())
             label = meta["label"]
             label_id = _intern(client, t, label)
             chunks = [(None, c) for c in chunk_text(body, max_chars=400)]
-            _upsert_document(
+            ev_kind = _upsert_document(
                 conn,
                 doc_id=meta["doc_id"],
                 title=meta["title"],
@@ -289,6 +338,8 @@ def seed_docs(t: Targets, client: httpx.Client) -> int:
                 emb=emb,
                 to_pgvector=to_pgvector,
             )
+            if ev_kind:
+                events.append({"kind": ev_kind, "ref_id": meta["doc_id"], "label_ids": [label_id], "payload": {"store": "docs"}})
             count += 1
 
         for f in pdf_files:
@@ -301,7 +352,7 @@ def seed_docs(t: Targets, client: httpx.Client) -> int:
             for page_num, page_text in _extract_pdf_pages(f):
                 for c in chunk_text(page_text, max_chars=400):
                     chunks_with_pages.append((page_num, c))
-            _upsert_document(
+            ev_kind = _upsert_document(
                 conn,
                 doc_id=meta["doc_id"],
                 title=meta["title"],
@@ -313,6 +364,8 @@ def seed_docs(t: Targets, client: httpx.Client) -> int:
                 emb=emb,
                 to_pgvector=to_pgvector,
             )
+            if ev_kind:
+                events.append({"kind": ev_kind, "ref_id": meta["doc_id"], "label_ids": [label_id], "payload": {"store": "docs"}})
             count += 1
 
         for f in office_files:
@@ -325,7 +378,7 @@ def seed_docs(t: Targets, client: httpx.Client) -> int:
             for page_num, page_text in extract_office_pages(f):
                 for c in chunk_text(page_text, max_chars=400):
                     office_chunks.append((page_num, c))
-            _upsert_document(
+            ev_kind = _upsert_document(
                 conn,
                 doc_id=meta["doc_id"],
                 title=meta["title"],
@@ -337,8 +390,12 @@ def seed_docs(t: Targets, client: httpx.Client) -> int:
                 emb=emb,
                 to_pgvector=to_pgvector,
             )
+            if ev_kind:
+                events.append({"kind": ev_kind, "ref_id": meta["doc_id"], "label_ids": [label_id], "payload": {"store": "docs"}})
             count += 1
 
+    if events:
+        _emit_events(client, t, events)
     return count
 
 
