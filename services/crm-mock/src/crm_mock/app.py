@@ -14,12 +14,20 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, Header, HTTPException
 
 app = FastAPI(title="crm-mock")
+_NOTES_CACHE: tuple[str, int, int, list[dict]] | None = None
 
 
 def _notes() -> list[dict]:
+    global _NOTES_CACHE
     default = Path(__file__).resolve().parents[4] / "seed" / "crm.json"
     path = Path(os.environ.get("CRM_DATA", str(default)))
-    return json.loads(path.read_text())["notes"]
+    st = path.stat()
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    if _NOTES_CACHE and _NOTES_CACHE[:3] == key:
+        return _NOTES_CACHE[3]
+    loaded = json.loads(path.read_text())["notes"]
+    _NOTES_CACHE = (*key, loaded)
+    return loaded
 
 
 def _service(authorization: str = Header(default="")) -> None:
@@ -29,7 +37,16 @@ def _service(authorization: str = Header(default="")) -> None:
 
 
 def _visible(note: dict, user: str) -> bool:
-    return user in note["acl"]
+    return user in note.get("acl", [])
+
+
+def _matches_query(note: dict, words: list[str]) -> bool:
+    if not words:
+        return True
+    haystack = " ".join(
+        str(note.get(k) or "") for k in ("title", "body", "client", "date")
+    ).lower()
+    return any(w in haystack for w in words)
 
 
 @app.get("/healthz")
@@ -38,19 +55,50 @@ def healthz() -> dict:
 
 
 @app.get("/api/notes", dependencies=[Depends(_service)])
-def search(q: str = "", limit: int = 20, x_on_behalf_of: str = Header(...)) -> dict:
+def search(
+    q: str = "",
+    limit: int = 20,
+    offset: int = 0,
+    scope: str = "user",
+    x_on_behalf_of: str | None = Header(default=None),
+) -> dict:
     words = [w for w in q.lower().split() if w]
+    lim = max(1, min(limit, 500))
+    off = max(0, offset)
+    if scope == "desk":
+        # Desk/group-shared notes ONLY (explicit non-empty `groups` tag; never per-user ACL-only notes).
+        hits = [
+            n for n in _notes()
+            if n.get("groups") and _matches_query(n, words)
+        ]
+        page = hits[off : off + lim]
+        return {"notes": page, "total": len(hits), "has_more": (off + lim) < len(hits)}
+    if not x_on_behalf_of:
+        raise HTTPException(400, "X-On-Behalf-Of header required")
     hits = [
         n for n in _notes()
-        if _visible(n, x_on_behalf_of) and (not words or any(w in (n["title"] + " " + n["body"]).lower() for w in words))
+        if _visible(n, x_on_behalf_of) and _matches_query(n, words)
     ]
-    return {"notes": hits[: max(1, min(limit, 100))]}
+    page = hits[off : off + lim]
+    return {"notes": page, "total": len(hits), "has_more": (off + lim) < len(hits)}
 
 
 @app.get("/api/notes/{note_id}", dependencies=[Depends(_service)])
-def get(note_id: str, x_on_behalf_of: str = Header(...)) -> dict:
+def get(
+    note_id: str,
+    scope: str = "user",
+    x_on_behalf_of: str | None = Header(default=None),
+) -> dict:
     for n in _notes():
-        if n["id"] == note_id and _visible(n, x_on_behalf_of):
+        if n["id"] != note_id:
+            continue
+        if scope == "desk":
+            if n.get("groups"):
+                return n
+            break
+        if not x_on_behalf_of:
+            raise HTTPException(400, "X-On-Behalf-Of header required")
+        if _visible(n, x_on_behalf_of):
             return n
     raise HTTPException(404, "not found")
 

@@ -66,12 +66,73 @@ def to_pgvector(vec: list[float]) -> str:
     return "[" + ",".join(f"{v:.6f}" for v in vec) + "]"
 
 
-def chunk_text(text: str, max_chars: int = 900) -> list[str]:
-    """Split on paragraphs, packing them into chunks of at most ``max_chars``."""
+def _split_long_block(block: str, max_chars: int, overlap: int) -> list[str]:
+    """Split an oversized single-newline or dense block (e.g. PDF page, Excel sheet, PPTX slide) into chunks <= max_chars."""
+    eff_overlap = max(0, min(overlap, max_chars // 3))
+    lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+    if not lines:
+        return []
+
+    # First ensure no individual line exceeds max_chars by breaking on word/char boundaries.
+    pieces: list[str] = []
+    for ln in lines:
+        if len(ln) <= max_chars:
+            pieces.append(ln)
+            continue
+        start = 0
+        n = len(ln)
+        while start < n:
+            end = min(start + max_chars, n)
+            if end < n:
+                cut = ln.rfind(" ", start + max_chars // 2, end)
+                if cut > start:
+                    end = cut
+            seg = ln[start:end].strip()
+            if seg:
+                pieces.append(seg)
+            if end >= n:
+                break
+            nxt = max(start + 1, end - eff_overlap) if eff_overlap else end
+            start = nxt
+
+    out: list[str] = []
+    cur = ""
+    for piece in pieces:
+        if cur and len(cur) + len(piece) + 1 > max_chars:
+            out.append(cur)
+            if eff_overlap:
+                tail = cur[-eff_overlap:].lstrip()
+                if tail and len(tail) + len(piece) + 1 <= max_chars:
+                    cur = f"{tail}\n{piece}"
+                else:
+                    cur = piece
+            else:
+                cur = piece
+        else:
+            cur = f"{cur}\n{piece}" if cur else piece
+    if cur:
+        out.append(cur)
+    return out
+
+
+def chunk_text(text: str, max_chars: int = 900, overlap: int | None = None) -> list[str]:
+    """Split on paragraphs, packing them into chunks of at most ``max_chars``.
+
+    Oversized blocks (such as single-newline PDF pages, Excel sheets, or PPTX slides) are further split on
+    single newlines and word boundaries with sliding-window overlap so every chunk fits within ``max_chars``.
+    """
+    max_chars = max(64, max_chars)
+    block_overlap = min(120, max_chars // 4) if overlap is None else max(0, overlap)
     paras = [p.strip() for p in text.split("\n\n") if p.strip()]
     chunks: list[str] = []
     cur = ""
     for p in paras:
+        if len(p) > max_chars:
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            chunks.extend(_split_long_block(p, max_chars, block_overlap))
+            continue
         if cur and len(cur) + len(p) + 2 > max_chars:
             chunks.append(cur)
             cur = p

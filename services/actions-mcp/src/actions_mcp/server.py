@@ -10,9 +10,11 @@ An approved call is written to the outbox once (the approval id is the idempoten
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
+import re
 import uuid
 
 from conclave_contracts import CONCLAVE_META_KEY, ToolResultMeta
@@ -21,6 +23,43 @@ from conclave_mcp_kit.stores import connect
 from mcp.types import CallToolResult, TextContent
 
 SERVER = "actions"
+
+_AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
+_PEM_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b")
+
+
+def _has_jwt(text: str) -> bool:
+    for m in _JWT_RE.finditer(text):
+        hdr = m.group(0).split(".", 1)[0]
+        try:
+            pad = "=" * ((4 - len(hdr) % 4) % 4)
+            decoded = json.loads(base64.urlsafe_b64decode(hdr + pad))
+            if isinstance(decoded, dict) and ("alg" in decoded or "typ" in decoded):
+                return True
+        except ValueError:
+            continue  # not base64 JSON, so not a token header
+    return False
+
+
+def scan_outbound_dlp(text: str, deny_regex: str = "") -> str | None:
+    """Scan outbound text for embedded credentials/tokens or platform export_deny_regex."""
+    if not text:
+        return None
+    if _AWS_KEY_RE.search(text):
+        return "outbound content blocked by DLP: contains AWS access key"
+    if _PEM_KEY_RE.search(text):
+        return "outbound content blocked by DLP: contains private key material"
+    if _has_jwt(text):
+        return "outbound content blocked by DLP: contains bearer token / JWT"
+    extra = (deny_regex or "").strip() or os.environ.get("CONCLAVE_EXPORT_DENY_REGEX", "").strip()
+    if extra:
+        try:
+            if re.search(extra, text):
+                return "outbound content blocked by platform DLP policy"
+        except re.error:
+            return "outbound content blocked: invalid platform export_deny_regex"
+    return None
 
 
 def outbox_url() -> str:
@@ -54,6 +93,16 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
         unknown = [r for r in recipients if await core.principal(r) is None]
         if unknown:
             return text_result(f"unknown recipients: {', '.join(unknown)}", is_error=True)
+        # DLP scan on outbound text BEFORE creating any approval or enqueueing.
+        try:
+            rt_cfg = await core.runtime_config(max_age=2.0)
+            deny_re = str(rt_cfg.get("export_deny_regex") or "")
+        except Exception:  # noqa: BLE001
+            deny_re = ""
+        outbound_text = "\n".join(str(args.get(k) or "") for k in ("subject", "body"))
+        dlp_err = scan_outbound_dlp(outbound_text, deny_re)
+        if dlp_err:
+            return _result(call, dlp_err, status="declined", is_error=True)
         label_info = await core.label_set_info(call.claims.task_id)
         label_ids = label_info["label_ids"]
         untrusted = bool(label_info.get("untrusted_data_read", bool(label_ids)))
@@ -74,13 +123,13 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
             row = await (
                 await conn.execute(
                     """
-                    insert into outbox (outbox_id, approval_id, task_id, space_id, requested_by, kind, payload, label_ids)
-                    values (%s, %s, %s, %s, %s, %s, %s, %s)
+                    insert into outbox (outbox_id, approval_id, task_id, space_id, epoch, requested_by, kind, payload, label_ids)
+                    values (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                     on conflict (approval_id) do update set approval_id = excluded.approval_id
                     returning outbox_id, status, (xmax = 0) as inserted
                     """,
                     (f"out_{uuid.uuid4().hex[:16]}", apr["approval_id"], call.claims.task_id, call.claims.space,
-                     call.claims.requested_by, kind, json.dumps(args), label_ids),
+                     call.claims.epoch, call.claims.requested_by, kind, json.dumps(args), label_ids),
                 )
             ).fetchone()
             await conn.commit()
