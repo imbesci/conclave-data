@@ -19,7 +19,7 @@
       "division_id": "credit",
       "display_name": "Credit Division",
       "group_ids": ["research", "credit"],
-      "enabled_tools": ["store1.*", "docs.*", "room_files.*", "skills.load", "artifacts.*", "crm.*", "sandbox.*", "actions.email_send"],
+      "enabled_tools": ["store1.*", "docs.*", "room_files.*", "skills.load", "artifacts.*", "scenarios.*", "crm.*", "sandbox.*", "actions.email_send"],
       "label_mode": "per_person",
       "max_concurrent_tasks_per_room": 4
     },
@@ -27,7 +27,7 @@
       "division_id": "equities",
       "display_name": "Equities Division",
       "group_ids": ["research", "equities"],
-      "enabled_tools": ["store1.*", "docs.*", "room_files.*", "skills.load", "artifacts.*", "sandbox.*", "actions.email_send"],
+      "enabled_tools": ["store1.*", "docs.*", "room_files.*", "skills.load", "artifacts.*", "scenarios.*", "sandbox.*", "actions.email_send"],
       "label_mode": "per_person",
       "max_concurrent_tasks_per_room": 6
     }
@@ -43,7 +43,7 @@
     {"space_id": "div-equities", "kind": "division", "name": "Equities Division", "created_by": "chloe", "admission": [["equities"]], "barriers": ["public"], "division_id": "equities"}
   ],
   "connectors": [
-    {"actor": "system", "server_id": "store1", "display_name": "Structured Warehouse (Store 1)", "enabled": true, "rollout_scope": "global", "replay_safe_tools": ["store1.search", "store1.get", "store1.aggregate"]},
+    {"actor": "system", "server_id": "store1", "display_name": "Structured Warehouse (Store 1)", "enabled": true, "rollout_scope": "global", "replay_safe_tools": ["store1.search", "store1.get", "store1.aggregate", "store1.query"]},
     {"actor": "system", "server_id": "docs", "display_name": "Research & Credit Library (Docs)", "enabled": true, "rollout_scope": "global", "replay_safe_tools": ["docs.search", "docs.read"]},
     {"actor": "system", "server_id": "crm", "display_name": "Client Notes (CRM)", "enabled": true, "rollout_scope": "global", "replay_safe_tools": ["crm.search", "crm.get"]},
     {"actor": "system", "server_id": "sandbox", "display_name": "Fargate Python Sandbox", "enabled": true, "rollout_scope": "global", "replay_safe_tools": ["sandbox.read_file", "sandbox.list_files", "sandbox.job_status"]},

@@ -10,6 +10,7 @@ import csv
 import io
 import os
 from decimal import Decimal
+from typing import Any
 
 from conclave_mcp_kit import (
     ArtifactStore,
@@ -23,6 +24,19 @@ from conclave_mcp_kit import (
     text_result,
 )
 from mcp.types import CallToolResult
+
+from .query_engine import (
+    ALL_FIELDS,
+    ALLOWED_KINDS,
+    FILTER_OPS,
+    GROUP_FIELDS,
+    MEASURE_OPS,
+    NUMERIC_FIELDS,
+    SERIES_GRAINS,
+    QueryError,
+    execute_query,
+    parse_spec,
+)
 
 SERVER = "store1"
 ALLOWED_FIELDS = {"notional", "pnl", "exposure", "limit"}
@@ -106,8 +120,9 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
 
     @server.tool(
         name="aggregate",
-        description="Sum a numeric field over records of one kind, grouped by a field. "
-        f"sum_field: {sorted(ALLOWED_FIELDS)}; group_by: {sorted(ALLOWED_GROUPS)}.",
+        description="Simple sum of one numeric field over records of one kind, grouped by one field. "
+        f"sum_field: {sorted(ALLOWED_FIELDS)}; group_by: {sorted(ALLOWED_GROUPS)}. "
+        "Use store1.query instead when you need filters, multiple measures, ratios, share of total, sorting, limits, or history.",
     )
     async def aggregate(kind: str, sum_field: str, group_by: str) -> CallToolResult:
         try:
@@ -159,6 +174,82 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             payload=groups,
             extra_object_ref=agg_ref,
             extra_evidence=agg_ev,
+        )
+
+    @server.tool(
+        name="query",
+        description=(
+            "Flexible analytical query over warehouse records with typed filters, multiple measures, ratios of totals, "
+            "share of total, HAVING conditions on totals, sorting, limits, and point-in-time/time-series/period-over-period history. "
+            f"kind: {sorted(ALLOWED_KINDS)}. "
+            f"fields: {ALL_FIELDS} (numeric: {NUMERIC_FIELDS}; group_by: {GROUP_FIELDS}). "
+            f"filters: [{{field, op, value}}] with op in {list(FILTER_OPS)}. "
+            f"measures: [{{name, op, field?, weight_field?}}] with op in {list(MEASURE_OPS)}. "
+            "ratios: [{name, numerator, denominator, multiply_by?}] computed on aggregated totals (not row averages). "
+            "share_of_total: [measure_name,...] emits <name>_share. "
+            "having: [{measure, op, value}]. sort_by: [{field, direction:'asc'|'desc'}]. limit: 1..200. "
+            f"history: as_of ('YYYY-MM-DD'), compare_to ('YYYY-MM-DD' for prior/change/pct_change vs as_of or latest), "
+            f"or series_by ({list(SERIES_GRAINS)}, optional start_date/end_date). "
+            "Example: kind='exposure', group_by=['sector'], filters=[{field:'rating',op:'in',value:['BB','BBB']}], "
+            "measures=[{name:'total_exp',op:'sum',field:'exposure'},{name:'total_lim',op:'sum',field:'limit'}], "
+            "ratios=[{name:'utilization',numerator:'total_exp',denominator:'total_lim'}], share_of_total=['total_exp']."
+        ),
+    )
+    async def query(
+        kind: str,
+        measures: list[dict[str, Any]],
+        filters: list[dict[str, Any]] | None = None,
+        group_by: list[str] | None = None,
+        ratios: list[dict[str, Any]] | None = None,
+        share_of_total: list[str] | None = None,
+        having: list[dict[str, Any]] | None = None,
+        sort_by: list[dict[str, Any]] | None = None,
+        limit: int = 50,
+        as_of: str | None = None,
+        series_by: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        compare_to: str | None = None,
+    ) -> CallToolResult:
+        try:
+            call = await guard.check("query")
+        except PermissionError as exc:
+            return refused(exc)
+        try:
+            spec = parse_spec(
+                {
+                    "kind": kind,
+                    "measures": measures,
+                    "filters": filters or [],
+                    "group_by": group_by or [],
+                    "ratios": ratios or [],
+                    "share_of_total": share_of_total or [],
+                    "having": having or [],
+                    "sort_by": sort_by or [],
+                    "limit": limit,
+                    "as_of": as_of,
+                    "series_by": series_by,
+                    "start_date": start_date,
+                    "end_date": end_date,
+                    "compare_to": compare_to,
+                }
+            )
+        except QueryError as exc:
+            return text_result(f"invalid query: {exc}", is_error=True)
+
+        async with labeled_tx(store_url(), call.permitted, application_name=call.claims.task_id) as conn:
+            res = await execute_query(conn, spec, list(call.permitted))
+
+        return await labeled_result(
+            call,
+            core,
+            SERVER,
+            [],
+            extra_label_ids=res["contributing_labels"],
+            payload=res["rows"],
+            extra_object_ref=res["ref"],
+            extra_evidence=res["evidence"],
+            summary=f"Ref: {res['ref']} — {res['plain_query']}",
         )
 
     @server.tool(
