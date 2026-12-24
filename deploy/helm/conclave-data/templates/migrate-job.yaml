@@ -29,6 +29,7 @@ spec:
               conclave-store-migrate docs_mcp --create-db --url "$ADMIN_URL/{{ .Values.stores.docsDb }}" &&
               conclave-store-migrate actions_mcp --create-db --url "$ADMIN_URL/{{ .Values.stores.actionsDb }}"
           env:
+            - { name: PGSSLMODE, value: require }
             - name: ADMIN_URL
               valueFrom: { secretKeyRef: { name: {{ .Values.stores.adminSecret }}, key: url } }
           securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }

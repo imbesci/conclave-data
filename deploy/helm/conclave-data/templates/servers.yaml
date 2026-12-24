@@ -29,7 +29,7 @@ spec:
             {{- include "conclave-data.env" $ | nindent 12 }}
             - name: OTEL_SERVICE_NAME
               value: conclave-mcp-{{ $name }}
-          readinessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 5 }
+          readinessProbe: { httpGet: { path: /readyz, port: http }, periodSeconds: 5, timeoutSeconds: 5 }
           livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10 }
           resources: {{- toYaml $svc.resources | nindent 12 }}
 ---

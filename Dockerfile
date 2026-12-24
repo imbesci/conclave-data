@@ -18,7 +18,7 @@ RUN useradd --uid 10001 --create-home conclave
 COPY --from=build --chown=conclave /src/conclave-data/.venv /app/.venv
 COPY --from=build --chown=conclave /src/conclave-data/seed /app/seed
 WORKDIR /app
-ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1 CONCLAVE_SEED_DIR=/app/seed CRM_DATA=/app/seed/crm.json
+ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1 HOST=0.0.0.0 CONCLAVE_SEED_DIR=/app/seed CRM_DATA=/app/seed/crm.json
 USER 10001
 EXPOSE 8080
 CMD ["store1-mcp"]

@@ -26,6 +26,7 @@ from conclave_mcp_kit import (
     serve,
     text_result,
 )
+from conclave_mcp_kit.stores import connect_sync
 from mcp.types import CallToolResult
 
 from .query_engine import (
@@ -98,6 +99,7 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
         "Structured warehouse: credit exposures, positions, deals and committee memos. Results are filtered to "
         "what everyone in the space may see.",
         jwks=jwks,
+        ready=lambda: connect_sync(store_url()).close(),
     )
 
     @server.tool(name="search", description="Full-text search over warehouse records. kind: exposure, position, deal, memo, note.")

@@ -7,8 +7,8 @@ kind: Job
 metadata:
   name: conclave-data-seed-{{ .Release.Revision }}
   annotations:
-    helm.sh/hook: post-install,post-upgrade
-    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    helm.sh/hook: post-install # not on upgrades: the seed would undo what was changed since
+    helm.sh/hook-delete-policy: before-hook-creation # the finished Job stays, so its log can be read
 spec:
   backoffLimit: 3
   template:
@@ -42,6 +42,7 @@ spec:
               value: {{ .Values.stores.docsDb | quote }}
             - name: CONCLAVE_ACTIONS_DB
               value: {{ .Values.stores.actionsDb | quote }}
+            - { name: PGSSLMODE, value: require }
             - name: CONCLAVE_STORE_ADMIN_URL
               valueFrom: { secretKeyRef: { name: {{ .Values.stores.adminSecret }}, key: url } }
             {{- if .Values.seed.configMapName }}

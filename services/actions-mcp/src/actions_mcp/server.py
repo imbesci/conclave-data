@@ -19,7 +19,7 @@ import uuid
 
 from conclave_contracts import CONCLAVE_META_KEY, ToolResultMeta
 from conclave_mcp_kit import CoreClient, Guard, build_server, refused, serve, text_result
-from conclave_mcp_kit.stores import connect
+from conclave_mcp_kit.stores import connect, connect_sync
 from mcp.types import CallToolResult, TextContent
 
 SERVER = "actions"
@@ -97,6 +97,7 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
         "Actions that leave Conclave. Each one needs the requester's approval; if the result says approval_required, "
         "wait for the approval and make the same call again.",
         jwks=jwks,
+        ready=lambda: connect_sync(outbox_url()).close(),
     )
 
     async def gated(call, tool: str, kind: str, args: dict, recipients: list[str], summary: dict) -> CallToolResult:
