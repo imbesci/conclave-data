@@ -502,8 +502,8 @@ async def test_change_log_upgrade_drains_existing_rows_without_skip_or_duplicate
             )
 
         # 3. Run normal upgrade migrations + insert post-upgrade rows.
-        assert apply_migrations(s1_admin, "store1_mcp") == ["0006_fix_sandbox_change_order.sql"]
-        assert apply_migrations(d_admin, "docs_mcp") == ["0005_fix_sandbox_change_order.sql"]
+        assert apply_migrations(s1_admin, "store1_mcp") == ["0006_change_order.sql"]
+        assert apply_migrations(d_admin, "docs_mcp") == ["0005_change_order.sql"]
 
         with psycopg.connect(s1_admin, autocommit=True) as conn:
             conn.execute(
