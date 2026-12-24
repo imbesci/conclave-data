@@ -249,8 +249,9 @@ def seed_store1(t: Targets, client: httpx.Client) -> int:
                     label_id,
                 ),
             )
-    if events:
-        _emit_events(client, t, events)
+        # Before the commit: if core can't be told, nothing is stored either, and the next run finds and reports it all.
+        if events:
+            _emit_events(client, t, events)
     return len(records)
 
 
@@ -394,8 +395,9 @@ def seed_docs(t: Targets, client: httpx.Client) -> int:
                 events.append({"kind": ev_kind, "ref_id": meta["doc_id"], "label_ids": [label_id], "payload": {"store": "docs"}})
             count += 1
 
-    if events:
-        _emit_events(client, t, events)
+        # Before the commit: if core can't be told, nothing is stored either, and the next run finds and reports it all.
+        if events:
+            _emit_events(client, t, events)
     return count
 
 

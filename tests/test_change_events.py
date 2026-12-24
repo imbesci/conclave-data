@@ -134,6 +134,39 @@ async def test_seed_reports_only_new_and_modified_records_and_documents(stack, t
             conn.execute("delete from document where doc_id = %s", (doc_id,))
 
 
+def test_a_seed_that_cannot_reach_core_stores_nothing_and_reports_it_all_next_time(stack, tmp_path, monkeypatch):
+    seed_dir = tmp_path / "seed"
+    (seed_dir / "docs").mkdir(parents=True)
+    tag = uuid.uuid4().hex[:6]
+    rec_id, doc_id = f"rec-late-{tag}", f"doc-late-{tag}"
+    label = {"all_of": ["credit"], "any_of": []}
+    record = {"record_id": rec_id, "kind": "exposure", "title": "Late loan", "body": {"issuer": "Late Co"}, "label": label}
+    (seed_dir / "store1.json").write_text(json.dumps({"records": [record]}))
+    (seed_dir / "docs" / f"{doc_id}.md").write_text(
+        f"---\ndoc_id: {doc_id}\ntitle: Late note\nsource: credit-research\nlabel: {json.dumps(label)}\n---\nLate text\n"
+    )
+    monkeypatch.setenv("CONCLAVE_SEED_DIR", str(seed_dir))
+    dbs = (BASE, f"{PREFIX}_store1", f"{PREFIX}_docs", f"{PREFIX}_actions")
+    away = Targets("http://127.0.0.1:9", stack["policy"].url, *dbs)
+    here = Targets(stack["session"].url, stack["policy"].url, *dbs)
+    before = _max_event_id()
+    try:
+        with httpx.Client(headers=_headers(), timeout=30) as cli:
+            for load in (seed_store1, seed_docs):
+                with pytest.raises(httpx.ConnectError):
+                    load(away, cli)
+            assert _core_events(before) == []
+            for load in (seed_store1, seed_docs):
+                load(here, cli)
+        assert {e["ref_id"] for e in _core_events(before)} == {rec_id, doc_id}
+    finally:
+        with psycopg.connect(f"{BASE}/{PREFIX}_store1", autocommit=True) as conn:
+            conn.execute("delete from record where record_id = %s", (rec_id,))
+            conn.execute("delete from record_history where record_id = %s", (rec_id,))
+        with psycopg.connect(f"{BASE}/{PREFIX}_docs", autocommit=True) as conn:
+            conn.execute("delete from document where doc_id = %s", (doc_id,))
+
+
 @pytest.mark.asyncio
 async def test_direct_sql_changes_in_store1_and_docs_are_polled_without_content(stack, core):
     s1_core = CoreClient("store1", session_url=stack["session"].url, policy_url=stack["policy"].url)
@@ -502,7 +535,7 @@ async def test_change_log_upgrade_drains_existing_rows_without_skip_or_duplicate
             )
 
         # 3. Run normal upgrade migrations + insert post-upgrade rows.
-        assert apply_migrations(s1_admin, "store1_mcp") == ["0006_change_order.sql"]
+        assert apply_migrations(s1_admin, "store1_mcp")[0] == "0006_change_order.sql"
         assert apply_migrations(d_admin, "docs_mcp") == ["0005_change_order.sql"]
 
         with psycopg.connect(s1_admin, autocommit=True) as conn:

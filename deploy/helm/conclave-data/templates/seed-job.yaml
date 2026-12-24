@@ -1,6 +1,7 @@
 {{- if .Values.seed.enabled }}
 # Opt-in POC seed Job for data stores (Store 1 SQL rows + Store 2 Markdown & multi-page PDF chunks + Actions schema).
-# Runs under serviceAccountName: conclave-data; only calls policy-svc /v1/labels:intern (ServiceCaller) and store RDS.
+# Runs under serviceAccountName: conclave-data; calls policy-svc /v1/labels:intern, session-svc /v1/events (what changed, so
+# monitors can react) and store RDS.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -25,6 +26,8 @@ spec:
           env:
             - name: AWS_REGION
               value: {{ .Values.aws.region | quote }}
+            - name: CONCLAVE_SESSION_URL
+              value: {{ .Values.core.sessionUrl | quote }}
             - name: CONCLAVE_POLICY_URL
               value: {{ .Values.core.policyUrl | quote }}
             - name: CONCLAVE_SERVICE_AUTH
