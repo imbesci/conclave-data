@@ -12,6 +12,7 @@ import os
 from decimal import Decimal
 from typing import Any
 
+import psycopg
 from conclave_mcp_kit import (
     ArtifactStore,
     CoreClient,
@@ -237,8 +238,11 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
         except QueryError as exc:
             return text_result(f"invalid query: {exc}", is_error=True)
 
-        async with labeled_tx(store_url(), call.permitted, application_name=call.claims.task_id) as conn:
-            res = await execute_query(conn, spec, list(call.permitted))
+        try:
+            async with labeled_tx(store_url(), call.permitted, application_name=call.claims.task_id) as conn:
+                res = await execute_query(conn, spec, list(call.permitted))
+        except psycopg.errors.QueryCanceled:
+            return text_result("query timed out; narrow filters or date range and try again", is_error=True)
 
         return await labeled_result(
             call,

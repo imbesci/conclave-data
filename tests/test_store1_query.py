@@ -335,3 +335,203 @@ async def test_query_rejects_injection_and_invalid_specs(core, stack, shared_roo
     for spec in bad_specs:
         r = await _call(core, stack, task, spec)
         assert r.is_error, f"should have rejected {spec}"
+
+
+async def test_execute_query_does_not_drop_labels_on_concurrent_commit(core, stack):
+    """REPEATABLE READ in labeled_tx prevents TOCTOU label loss when a labeled row commits mid-query."""
+    import uuid
+
+    import psycopg
+    from conclave_mcp_kit.stores import labeled_tx
+    from store1_mcp.query_engine import execute_query, parse_spec
+    from store1_mcp.server import store_url
+
+    from tests.conftest import BASE, PREFIX
+
+    lbl_credit = core.post(
+        f"{stack['policy'].url}/v1/labels:intern", json={"all_of": ["credit"], "any_of": []}
+    ).json()["label_id"]
+    lbl_secret = core.post(
+        f"{stack['policy'].url}/v1/labels:intern", json={"all_of": ["credit", "deal-falcon"], "any_of": []}
+    ).json()["label_id"]
+
+    tag = f"TOCTOU_{uuid.uuid4().hex[:6]}"
+    admin_store1 = f"{BASE}/{PREFIX}_store1"
+    r1_id = f"exp-base-{tag}"
+    r2_id = f"exp-secret-{tag}"
+
+    with psycopg.connect(admin_store1, autocommit=True) as adm:
+        adm.execute(
+            """insert into record (record_id, kind, title, body, acg_all_of, acg_any_of, label_id, as_of)
+               values (%s, 'exposure', 'Base', %s::jsonb, '{credit}', '{}', %s, '2026-12-31')""",
+            (r1_id, json.dumps({"issuer": "BaseCo", "sector": tag, "exposure": 100.0, "limit": 200.0}), lbl_credit),
+        )
+
+    try:
+        spec = parse_spec(
+            {
+                "kind": "exposure",
+                "filters": [{"field": "sector", "op": "eq", "value": tag}],
+                "measures": [{"name": "total_exp", "op": "sum", "field": "exposure"}],
+            }
+        )
+
+        class RaceConn:
+            def __init__(self, inner):
+                self._inner = inner
+                self._injected = False
+
+            async def execute(self, sql, params=None):
+                cur = await self._inner.execute(sql, params)
+                if not self._injected and "array_agg(distinct label_id)" in sql:
+                    self._injected = True
+                    with psycopg.connect(admin_store1, autocommit=True) as adm:
+                        adm.execute(
+                            """insert into record (record_id, kind, title, body, acg_all_of, acg_any_of, label_id, as_of)
+                               values (%s, 'exposure', 'Secret', %s::jsonb, '{credit,deal-falcon}', '{}', %s, '2026-12-31')""",
+                            (
+                                r2_id,
+                                json.dumps({"issuer": "SecretCo", "sector": tag, "exposure": 500.0, "limit": 500.0}),
+                                lbl_secret,
+                            ),
+                        )
+                return cur
+
+        async with labeled_tx(store_url(), [lbl_credit, lbl_secret], application_name="snapshot-test") as conn:
+            res = await execute_query(RaceConn(conn), spec, [lbl_credit, lbl_secret])
+
+        total = res["rows"][0]["total_exp"]
+        labels = res["contributing_labels"]
+        assert total == 100.0 and labels == [lbl_credit]
+    finally:
+        with psycopg.connect(admin_store1, autocommit=True) as adm:
+            adm.execute("delete from record where record_id = any(%s)", ([r1_id, r2_id],))
+
+
+async def test_series_by_agrees_with_as_of_at_every_period_end(core, stack, new_task):
+    """series_by carries forward active records so every period matches as_of at that period end."""
+    import calendar
+    import datetime as dt
+
+    t_ana = new_task("personal_ana", "ana")
+
+    def period_end(period_str: str, grain: str) -> str:
+        d = dt.date.fromisoformat(period_str)
+        if grain == "day":
+            return d.isoformat()
+        if grain == "month":
+            return dt.date(d.year, d.month, calendar.monthrange(d.year, d.month)[1]).isoformat()
+        end_month = d.month + 2
+        return dt.date(d.year, end_month, calendar.monthrange(d.year, end_month)[1]).isoformat()
+
+    for grain in ("day", "month", "quarter"):
+        series = await _call(
+            core,
+            stack,
+            t_ana,
+            {
+                "kind": "exposure",
+                "series_by": grain,
+                "measures": [{"name": "total_exp", "op": "sum", "field": "exposure"}],
+            },
+        )
+        assert not series.is_error, _text(series)
+        items = _body(series)["items"]
+        assert items, f"expected non-empty {grain} series"
+        for row in items:
+            end_iso = period_end(row["period"], grain)
+            asof = await _call(
+                core,
+                stack,
+                t_ana,
+                {
+                    "kind": "exposure",
+                    "as_of": end_iso,
+                    "measures": [{"name": "total_exp", "op": "sum", "field": "exposure"}],
+                },
+            )
+            assert not asof.is_error, _text(asof)
+            expected = _body(asof)["items"][0]["total_exp"]
+            assert row["total_exp"] == expected, (
+                f"series_by={grain!r} period={row['period']} ({end_iso}) gave {row['total_exp']} != as_of {expected}"
+            )
+        if grain == "month":
+            by_p = {r["period"]: r["total_exp"] for r in items}
+            assert by_p["2026-11-01"] == 683_000_000
+
+
+async def test_query_collisions_null_ratio_change_and_timeout(core, stack, new_task, monkeypatch):
+    t_ana = new_task("personal_ana", "ana")
+
+    # 1. Duplicate share_of_total returns clean validation error instead of Postgres AmbiguousColumn 500.
+    dup_share = await _call(
+        core,
+        stack,
+        t_ana,
+        {
+            "kind": "exposure",
+            "group_by": ["sector"],
+            "measures": [{"name": "exp", "op": "sum", "field": "exposure"}],
+            "share_of_total": ["exp", "exp"],
+            "sort_by": [{"field": "exp_share", "direction": "desc"}],
+        },
+    )
+    assert dup_share.is_error and "invalid query:" in _text(dup_share)
+
+    # 2. compare_to suffix collision returns clean validation error instead of silently overwriting prior column.
+    cmp_col = await _call(
+        core,
+        stack,
+        t_ana,
+        {
+            "kind": "exposure",
+            "as_of": "2026-12-31",
+            "compare_to": "2026-09-30",
+            "measures": [
+                {"name": "exp", "op": "sum", "field": "exposure"},
+                {"name": "exp_prior", "op": "sum", "field": "limit"},
+            ],
+        },
+    )
+    assert cmp_col.is_error and "invalid query:" in _text(cmp_col)
+
+    # 3. compare_to does NOT fabricate non-null change on ratios or non-additive measures when prior is NULL.
+    cmp_null = await _call(
+        core,
+        stack,
+        t_ana,
+        {
+            "kind": "exposure",
+            "as_of": "2026-12-31",
+            "compare_to": "2026-03-31",
+            "group_by": ["issuer"],
+            "measures": [
+                {"name": "exp", "op": "sum", "field": "exposure"},
+                {"name": "lim", "op": "sum", "field": "limit"},
+                {"name": "avg_exp", "op": "avg", "field": "exposure"},
+            ],
+            "ratios": [{"name": "util", "numerator": "exp", "denominator": "lim"}],
+        },
+    )
+    assert not cmp_null.is_error, _text(cmp_null)
+    meridian = next(r for r in _body(cmp_null)["items"] if r["issuer"] == "Meridian Foods")
+    assert meridian["util_prior"] is None and meridian["util_pct_change"] is None and meridian["util_change"] is None
+    assert meridian["avg_exp_prior"] is None and meridian["avg_exp_change"] is None
+    assert meridian["exp_change"] == meridian["exp"] == 400_000_000  # additive sum still reflects new exposure cleanly
+
+    # 4. QueryCanceled (statement_timeout) surfaces as a clean tool error instead of an unhandled exception.
+    import psycopg
+    import store1_mcp.server as store1_server
+
+    async def _timeout(*_a, **_kw):
+        raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
+
+    monkeypatch.setattr(store1_server, "execute_query", _timeout)
+    timed = await _call(
+        core,
+        stack,
+        t_ana,
+        {"kind": "exposure", "measures": [{"name": "n", "op": "count"}]},
+    )
+    assert timed.is_error and "timed out" in _text(timed).lower()
+
