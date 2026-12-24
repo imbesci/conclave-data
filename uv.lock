@@ -1811,6 +1811,7 @@ dependencies = [
     { name = "conclave-policy" },
     { name = "conclave-service" },
     { name = "httpx" },
+    { name = "jsonschema" },
 ]
 
 [package.metadata]
@@ -1819,6 +1820,7 @@ requires-dist = [
     { name = "conclave-policy", editable = "../conclave-core/packages/conclave-policy" },
     { name = "conclave-service", editable = "../conclave-core/packages/conclave-service" },
     { name = "httpx", specifier = ">=0.28" },
+    { name = "jsonschema", specifier = ">=4.25" },
 ]
 
 [[package]]
