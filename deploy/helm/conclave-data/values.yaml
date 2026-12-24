@@ -44,6 +44,8 @@ relay:
   mode: ses
   emailDomain: example.com
   emailFrom: conclave-noreply@example.com
+  # How long an approved email is tried again while the mail service is down. After that people are told it was not sent.
+  retryHours: 24
 
 otel:
   endpoint: http://otel-collector.observability:4318

@@ -70,6 +70,16 @@ def digest(args: dict) -> str:
     return "sha256:" + hashlib.sha256(json.dumps(args, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+_STATE_NOTES = {
+    "queued": "Approved and waiting to be sent. It has not been sent yet.",
+    "sending": "It is being sent right now.",
+    "sent": "It was sent.",
+    "failed": "It was not sent.",
+    "blocked": "It was not sent.",
+    "unconfirmed": "It may or may not have gone out. Do not send it again without asking.",
+}
+
+
 def _result(call, text: str, *, status: str = "ok", approval_id: str | None = None, label_ids: list[int] | None = None,
             is_error: bool = False) -> CallToolResult:
     meta = ToolResultMeta(
@@ -126,7 +136,7 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
                     insert into outbox (outbox_id, approval_id, task_id, space_id, epoch, requested_by, kind, payload, label_ids)
                     values (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                     on conflict (approval_id) do update set approval_id = excluded.approval_id
-                    returning outbox_id, status, (xmax = 0) as inserted
+                    returning outbox_id, status, note, (xmax = 0) as inserted
                     """,
                     (f"out_{uuid.uuid4().hex[:16]}", apr["approval_id"], call.claims.task_id, call.claims.space,
                      call.claims.epoch, call.claims.requested_by, kind, json.dumps(args), label_ids),
@@ -134,7 +144,8 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
             ).fetchone()
             await conn.commit()
         state = "queued" if row["inserted"] else f"already {row['status']}"
-        return _result(call, json.dumps({"status": state, "outbox_id": row["outbox_id"], "approval_id": apr["approval_id"]}),
+        return _result(call, json.dumps({"status": state, "outbox_id": row["outbox_id"], "approval_id": apr["approval_id"],
+                                         "note": row["note"] or _STATE_NOTES[row["status"]]}),
                        approval_id=apr["approval_id"])
 
     @server.tool(

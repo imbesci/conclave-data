@@ -42,7 +42,7 @@ spec:
   ports: [{ name: http, port: 80, targetPort: http }]
 {{- end }}
 ---
-# Sends approved actions from the outbox. More than one replica is safe: rows are claimed with skip locked.
+# Sends approved actions from the outbox. More than one replica is safe: a row is claimed before it is sent.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -66,6 +66,7 @@ spec:
             - { name: CONCLAVE_RELAY, value: {{ .Values.relay.mode | quote }} }
             - { name: CONCLAVE_EMAIL_DOMAIN, value: {{ .Values.relay.emailDomain | quote }} }
             - { name: CONCLAVE_EMAIL_FROM, value: {{ .Values.relay.emailFrom | quote }} }
+            - { name: CONCLAVE_RELAY_RETRY_HOURS, value: {{ .Values.relay.retryHours | quote }} }
             - { name: OTEL_SERVICE_NAME, value: conclave-actions-relay }
           resources: { requests: { cpu: 50m, memory: 128Mi }, limits: { memory: 256Mi } }
 {{- if .Values.crmMock.enabled }}

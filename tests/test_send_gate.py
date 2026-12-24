@@ -11,7 +11,7 @@ import psycopg
 
 from tests.test_data_plane import body_status, call, meta
 
-GOOD = "Northwind Logistics exposure is $182M against a limit of $250M, with leverage of 4.1x after the Q3 acquisition."
+GOOD = "Northwind Logistics exposure is $182M against a limit of $250M."
 
 
 def _gate(core, url, approval_id, until):

@@ -1,33 +1,57 @@
 """Sends queued outbox rows. Locally it appends to a mailbox file; on AWS it sends through SES.
 
-Rows are claimed one per short transaction with ``for update skip locked`` so several relays can run without
-sending anything twice. Before every send, the relay re-verifies fail-closed:
+Several relays can run at once: each takes one row at a time with ``for update skip locked``. Before every send, the
+relay re-verifies fail-closed:
   1. Live platform kill-switches for the row's specific action tool (never hardcoded to one tool).
   2. Epoch non-revocation & task non-cancellation (eliminating enqueue-to-send TOCTOU).
   3. Live IFC flow_allowed check against recipients for the row's label_ids.
   4. Live DLP scan against credential patterns & platform export_deny_regex.
   5. Core still has this exact payload as approved and, where the room or the firm asks for it, as checked against
      its sources.
-Transient delivery errors retry with bounded exponential backoff up to MAX_RELAY_ATTEMPTS before failing.
+Then the row is marked ``sending`` and committed before the mail service is called, so nothing is sent twice: if the
+relay stops or the connection breaks in the middle, nobody can know whether it went out, and the row becomes
+``unconfirmed`` instead of being sent again. When the mail service clearly did not take it, the relay tries again for
+RETRY_HOURS with growing pauses, then gives up. Whatever did not go out is reported to core, which tells people.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
+import psycopg
 from conclave_contracts import tool_matches
 from conclave_mcp_kit.stores import connect_sync
 
 from .server import digest, outbox_url, scan_outbound_dlp
 
-MAX_RELAY_ATTEMPTS = int(os.environ.get("CONCLAVE_RELAY_MAX_ATTEMPTS", "5"))
+log = logging.getLogger("actions-relay")
+
+RETRY_HOURS = float(os.environ.get("CONCLAVE_RELAY_RETRY_HOURS", "24"))
+MAX_PAUSE_SECONDS = 300
+SENDING_MINUTES = 5  # far longer than one send may take; a row still "sending" after this was interrupted
+MAX_REPORTS = 180  # about a week of hourly tries to tell core
+
+NOTE_REFUSED = "The mail service refused this email, so it was not sent."
+NOTE_GAVE_UP = "This email could not be sent for too long, so it was not sent."
+NOTE_UNCONFIRMED = (
+    "Sending was interrupted, so this email may or may not have gone out. Check with the recipients before sending it again."
+)
 _KIND_TO_TOOL = {"email": "actions.email_send"}
+
+
+class NotAccepted(Exception):
+    """The mail service refused this very email. Trying again would not help."""
+
+
+class MaybeSent(Exception):
+    """The connection broke after the email was handed over, so nobody can say whether it went out."""
 
 
 def _tool_for_kind(kind: str) -> str:
@@ -142,6 +166,8 @@ def _send_local(row: dict) -> None:
 
 def _send_ses(row: dict) -> None:
     import boto3
+    from botocore.config import Config
+    from botocore.exceptions import ClientError, HTTPClientError
 
     domain = os.environ.get("CONCLAVE_EMAIL_DOMAIN", "").strip()
     sender = os.environ.get("CONCLAVE_EMAIL_FROM", "").strip()
@@ -150,17 +176,85 @@ def _send_ses(row: dict) -> None:
             "CONCLAVE_EMAIL_DOMAIN and CONCLAVE_EMAIL_FROM must be configured to real domains for SES relay mode"
         )
     p = row["payload"]
-    boto3.client("sesv2").send_email(
-        FromEmailAddress=sender,
-        Destination={"ToAddresses": [f"{u}@{domain}" for u in p["to"]]},
-        Content={"Simple": {"Subject": {"Data": p["subject"]}, "Body": {"Text": {"Data": p["body"]}}}},
-    )
+    # One try per call: the library's own retries could send twice after a lost answer.
+    client = boto3.client("sesv2", config=Config(connect_timeout=10, read_timeout=30, retries={"total_max_attempts": 1}))
+    try:
+        client.send_email(
+            FromEmailAddress=sender,
+            Destination={"ToAddresses": [f"{u}@{domain}" for u in p["to"]]},
+            Content={"Simple": {"Subject": {"Data": p["subject"]}, "Body": {"Text": {"Data": p["body"]}}}},
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") in ("MessageRejected", "BadRequestException"):
+            raise NotAccepted(str(exc)) from exc
+        raise
+    except HTTPClientError as exc:  # no answer in time, or the connection closed; failing to connect is another error
+        raise MaybeSent(str(exc)) from exc
+
+
+def _pause(attempts: int) -> datetime:
+    return datetime.now(UTC) + timedelta(seconds=min(MAX_PAUSE_SECONDS, 2 ** min(attempts, 9)))
+
+
+def _given_up(row: dict) -> bool:
+    since = row.get("first_failed_at")
+    return since is not None and datetime.now(UTC) - since >= timedelta(hours=RETRY_HOURS)
+
+
+def _record(url: str, outbox_id: str, **changes: object) -> None:
+    """Write down how a send ended, on a fresh connection and more than once if need be.
+
+    If this never succeeds the row stays ``sending`` and becomes ``unconfirmed`` later. It is never sent again.
+    """
+    columns = ", ".join(f"{name} = %({name})s" for name in changes)
+    for left in (2, 1, 0):
+        try:
+            with connect_sync(url) as conn:
+                conn.execute(
+                    f"update outbox set {columns} where outbox_id = %(id)s and status in ('sending', 'unconfirmed')",
+                    {**changes, "id": outbox_id},
+                )
+            return
+        except psycopg.Error:
+            if not left:
+                raise
+            time.sleep(1)
+
+
+def _deliver(url: str, row: dict) -> bool:
+    """Send one claimed row and record the outcome."""
+    send = _send_ses if os.environ.get("CONCLAVE_RELAY") == "ses" else _send_local
+    now = datetime.now(UTC)
+    try:
+        send(row)
+    except MaybeSent as exc:
+        _record(url, row["outbox_id"], status="unconfirmed", error=str(exc)[:500], note=NOTE_UNCONFIRMED)
+    except NotAccepted as exc:
+        _record(url, row["outbox_id"], status="failed", error=str(exc)[:500], note=NOTE_REFUSED)
+    except Exception as exc:  # noqa: BLE001 - it did not go out: try again later, for a day
+        if _given_up(row):
+            _record(url, row["outbox_id"], status="failed", error=str(exc)[:500], note=NOTE_GAVE_UP)
+        else:
+            _record(
+                url, row["outbox_id"], status="queued", error=str(exc)[:500],
+                next_attempt_at=_pause(row["attempts"]), first_failed_at=row["first_failed_at"] or now,
+            )  # fmt: skip
+    else:
+        _record(url, row["outbox_id"], status="sent", sent_at=datetime.now(UTC), error=None, note=None)
+        return True
+    return False
 
 
 def relay_once(url: str | None = None, batch: int = 20) -> int:
-    send = _send_ses if os.environ.get("CONCLAVE_RELAY") == "ses" else _send_local
+    url = url or outbox_url()
     sent = 0
-    with connect_sync(url or outbox_url()) as conn:
+    with connect_sync(url) as conn:
+        conn.execute(
+            """update outbox set status = 'unconfirmed', error = 'the relay stopped while sending', note = %s
+               where status = 'sending' and claimed_at < now() - make_interval(mins => %s)""",
+            (NOTE_UNCONFIRMED, SENDING_MINUTES),
+        )
+        conn.commit()
         for _ in range(batch):
             cfg = _fetch_runtime_config()
             if cfg is None or cfg.get("actions_frozen", False) or "actions" in (cfg.get("disabled_servers") or []):
@@ -182,45 +276,79 @@ def relay_once(url: str | None = None, batch: int = 20) -> int:
             try:
                 block_reason = _reverify_send_allowed(row, cfg)
             except Exception as exc:  # noqa: BLE001 - core temporarily unreachable: pause/retry later, never send unverified
-                attempts = int(row.get("attempts") or 0) + 1
-                backoff = min(300, 2 ** min(attempts, 8))
-                next_at = datetime.now(UTC) + timedelta(seconds=backoff)
-                conn.execute(
-                    "update outbox set attempts = %s, next_attempt_at = %s, error = %s where outbox_id = %s",
-                    (attempts, next_at, f"reverify deferred: {str(exc)[:400]}", row["outbox_id"]),
-                )
+                error = f"reverify deferred: {str(exc)[:400]}"
+                if _given_up(row):
+                    conn.execute(
+                        "update outbox set status = 'failed', error = %s, note = %s where outbox_id = %s",
+                        (error, NOTE_GAVE_UP, row["outbox_id"]),
+                    )
+                else:
+                    tries = row["verify_attempts"] + 1
+                    conn.execute(
+                        """update outbox set verify_attempts = %s, next_attempt_at = %s, error = %s,
+                             first_failed_at = coalesce(first_failed_at, now()) where outbox_id = %s""",
+                        (tries, _pause(tries), error, row["outbox_id"]),
+                    )
                 conn.commit()
                 break
             if block_reason:
                 conn.execute(
-                    "update outbox set status = 'blocked', error = %s where outbox_id = %s",
-                    (block_reason[:500], row["outbox_id"]),
+                    "update outbox set status = 'blocked', error = %s, note = %s where outbox_id = %s",
+                    (block_reason[:500], block_reason[:500], row["outbox_id"]),
                 )
                 conn.commit()
                 continue
-            try:
-                send(row)
-                conn.execute(
-                    "update outbox set status = 'sent', sent_at = now(), attempts = coalesce(attempts, 0) + 1, error = null where outbox_id = %s",
-                    (row["outbox_id"],),
-                )
-                sent += 1
-            except Exception as exc:  # noqa: BLE001 - retry transient failures with exponential backoff
-                attempts = int(row.get("attempts") or 0) + 1
-                if attempts >= MAX_RELAY_ATTEMPTS:
-                    conn.execute(
-                        "update outbox set status = 'failed', attempts = %s, error = %s where outbox_id = %s",
-                        (attempts, str(exc)[:500], row["outbox_id"]),
-                    )
-                else:
-                    backoff = min(300, 2 ** min(attempts, 8))
-                    next_at = datetime.now(UTC) + timedelta(seconds=backoff)
-                    conn.execute(
-                        "update outbox set attempts = %s, next_attempt_at = %s, error = %s where outbox_id = %s",
-                        (attempts, next_at, str(exc)[:500], row["outbox_id"]),
-                    )
-            conn.commit()
+            claimed = conn.execute(
+                """update outbox set status = 'sending', claimed_at = now(), attempts = attempts + 1, verify_attempts = 0,
+                     next_attempt_at = null where outbox_id = %s returning *""",
+                (row["outbox_id"],),
+            ).fetchone()
+            conn.commit()  # from here on no other relay, and no later run of this one, sends it again
+            sent += _deliver(url, claimed)
     return sent
+
+
+def report_undelivered(url: str | None = None, batch: int = 20) -> int:
+    """Tell core about emails that did not go out, so the person who approved one hears about it.
+
+    A core that does not know this call yet answers 404. The row is kept and tried again, up to about a week.
+    """
+    session_url = os.environ.get("CONCLAVE_SESSION_URL", "").strip().rstrip("/")
+    if not session_url:
+        return 0
+    told = 0
+    with connect_sync(url or outbox_url()) as conn:
+        for _ in range(batch):
+            row = conn.execute(
+                """select * from outbox
+                   where status in ('failed', 'blocked', 'unconfirmed') and reported_at is null
+                     and report_attempts < %s and (report_next_at is null or report_next_at <= now())
+                   order by created_at limit 1
+                   for update skip locked""",
+                (MAX_REPORTS,),
+            ).fetchone()
+            if not row:
+                conn.rollback()
+                break
+            try:
+                httpx.post(
+                    f"{session_url}/v1/approvals/{row['approval_id']}/delivery",
+                    headers=_relay_headers(),
+                    json={"status": row["status"], "outbox_id": row["outbox_id"], "reason": row["note"] or ""},
+                    timeout=5,
+                ).raise_for_status()
+            except Exception as exc:  # noqa: BLE001 - keep it and tell core later
+                tries = row["report_attempts"] + 1
+                log.warning("could not report outbox row %s (%s) to core: %s", row["outbox_id"], row["status"], exc)
+                conn.execute(
+                    "update outbox set report_attempts = %s, report_next_at = %s where outbox_id = %s",
+                    (tries, datetime.now(UTC) + timedelta(seconds=min(3600, 30 * 2 ** min(tries, 7))), row["outbox_id"]),
+                )
+            else:
+                conn.execute("update outbox set reported_at = now() where outbox_id = %s", (row["outbox_id"],))
+                told += 1
+            conn.commit()
+    return told
 
 
 def main() -> None:
@@ -228,9 +356,16 @@ def main() -> None:
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--interval", type=float, default=2.0)
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    if args.once:
+        print(f"sent {relay_once()}")
+        report_undelivered()
+        return
     while True:
-        n = relay_once()
-        if args.once:
-            print(f"sent {n}")
-            return
+        for step in (relay_once, report_undelivered):
+            try:
+                step()
+            except Exception:  # the database was away for a moment: carry on
+                log.exception("the relay could not finish a round; trying again")
         time.sleep(args.interval)

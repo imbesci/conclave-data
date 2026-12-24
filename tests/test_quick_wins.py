@@ -148,7 +148,7 @@ async def test_crm_desk_shared_notes_in_division_and_acl_isolation(core, stack, 
 
 
 async def test_actions_dlp_and_relay_epoch_recheck_and_backoff(core, stack, new_task, monkeypatch):
-    from actions_mcp.relay import MAX_RELAY_ATTEMPTS, relay_once
+    from actions_mcp.relay import RETRY_HOURS, relay_once
 
     s = stack["session"].url
     t = new_task("personal_ana", "ana")
@@ -195,7 +195,8 @@ async def test_actions_dlp_and_relay_epoch_recheck_and_backoff(core, stack, new_
         assert row is not None and row[0] == "blocked"
         assert "cancelled" in (row[1] or "").lower()
 
-    # 3. Transient send error retries with exponential backoff (remains 'queued' with attempts=1 & next_attempt_at)!
+    # 3. Transient send error retries with exponential backoff (remains 'queued' with attempts=1 & next_attempt_at),
+    #    and gives up only after the retry window, not after a handful of tries.
     t_retry = new_task("personal_ana", "ana")
     req2 = await call(
         core,
@@ -229,13 +230,16 @@ async def test_actions_dlp_and_relay_epoch_recheck_and_backoff(core, stack, new_
         ).fetchone()
         assert r1[0] == "queued" and r1[1] == 1 and r1[2] is not None
         assert "temporary SMTP outage" in (r1[3] or "")
-        # Push attempts to MAX_RELAY_ATTEMPTS - 1 and reset next_attempt_at to trigger terminal 'failed'.
+        conn.execute("update outbox set attempts = 50, next_attempt_at = null where outbox_id = %s", (outbox_id2,))
+        conn.commit()
+        relay_once(os.environ["ACTIONS_URL"])
+        assert conn.execute("select status from outbox where outbox_id = %s", (outbox_id2,)).fetchone()[0] == "queued"
         conn.execute(
-            "update outbox set attempts = %s, next_attempt_at = now() - interval '1 second' where outbox_id = %s",
-            (MAX_RELAY_ATTEMPTS - 1, outbox_id2),
+            "update outbox set next_attempt_at = null, first_failed_at = now() - make_interval(hours => %s) where outbox_id = %s",
+            (int(RETRY_HOURS), outbox_id2),
         )
         conn.commit()
     relay_once(os.environ["ACTIONS_URL"])
     with psycopg.connect(os.environ["ACTIONS_URL"]) as conn:
         r2 = conn.execute("select status, attempts from outbox where outbox_id = %s", (outbox_id2,)).fetchone()
-        assert r2[0] == "failed" and r2[1] == MAX_RELAY_ATTEMPTS
+        assert r2[0] == "failed" and r2[1] == 52

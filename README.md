@@ -23,6 +23,8 @@ what everyone in the space may see.
 3. Stores 1 and 2 open a read-only transaction as `conclave_mcp_reader` with `app.permitted_labels` set to the
    epoch's permitted label IDs. Row-level security (`FORCE`d, so table owners are covered) returns only
    matching rows. A missing setting means an empty set, so a bug fails closed.
+   In the warehouse's history, each snapshot also holds the date it was replaced, so a record that moved to a
+   label the room may not read drops out of past-date figures from that day on.
 4. Store 3 can't apply labels, so the server asks it as each participant and keeps the intersection. Each
    note's ACL becomes a label, `any_of: [user:ana, user:ben]`, interned in the catalog. In a division space
    the audience is declared by policy, not by people, so per-user notes never qualify there.
@@ -34,6 +36,10 @@ what everyone in the space may see.
    recipient), then asks the requester for approval keyed by a digest of the exact arguments. The first
    call returns `approval_required`; the same call after approval is queued in the outbox once. A refusal
    never says which data blocked it.
+8. The relay sends each queued email once. While the mail service is down it keeps trying for 24 hours
+   (`relay.retryHours`, `CONCLAVE_RELAY_RETRY_HOURS`). If sending is interrupted halfway, the row becomes
+   `unconfirmed` and is not sent again, because it may have gone out. Whatever ends as `failed`, `blocked` or
+   `unconfirmed` is reported to core (`POST /v1/approvals/{id}/delivery`), which tells people.
 
 ## Layout
 
