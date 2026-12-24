@@ -420,10 +420,12 @@ def _base_cte_sql(
     *,
     as_of_override: str | None = None,
     cte_prefix: str = "",
-) -> tuple[str, list[str]]:
-    """Build the RLS-first + user-filter base CTE for current table, point-in-time `as_of`, or `series_by`.
+) -> tuple[str, str, list[str]]:
+    """Build the RLS-first + user-filter base and taint CTEs for current table, `as_of`, or `series_by`.
 
-    Returns ``(cte_sql, extra_group_selects)`` where `cte_sql` defines `{cte_prefix}base`.
+    Returns ``(cte_sql, taint_cte_name, extra_group_selects)`` where `cte_sql` defines `{cte_prefix}base` and
+    `{taint_cte_name}` yields every ``label_id`` of a visible row that influenced the query (through data, periods,
+    grouping, ordering, or superseding an earlier matching snapshot).
     """
     p = cte_prefix
     filter_clauses = [_compile_filter(flt, params, f"{p}f{i}") for i, flt in enumerate(spec.filters)]
@@ -440,8 +442,9 @@ def _base_cte_sql(
         if spec.start_date:
             params[f"{p}start_date"] = _parse_date(spec.start_date, "start_date")
             start_bound = f"and as_of >= %({p}start_date)s"
-        # Carry forward each record's latest visible snapshot as of every period end so series_by agrees
-        # with as_of(period_end) even when a record had no new snapshot during that period.
+        # Periods are driven only by records whose period-end snapshot in that period satisfies user_where, so
+        # filtered-out records never fabricate phantom periods. Each record's latest visible snapshot as of every
+        # active period end is then carried forward and filtered by user_where.
         cte = f"""
         {p}visible as (
           select record_id, as_of, kind, title, body, label_id
@@ -450,12 +453,19 @@ def _base_cte_sql(
             and kind = %(kind)s
             {end_bound}
         ),
-        {p}periods as (
-          select distinct
+        {p}period_latest as (
+          select distinct on (date_trunc('{grain}', as_of::timestamp)::date, record_id)
                  date_trunc('{grain}', as_of::timestamp)::date as period,
-                 (date_trunc('{grain}', as_of::timestamp) + interval '{period_span}' - interval '1 day')::date as period_end
+                 (date_trunc('{grain}', as_of::timestamp) + interval '{period_span}' - interval '1 day')::date as period_end,
+                 record_id, as_of, kind, title, body, label_id
           from {p}visible
           where true {start_bound}
+          order by date_trunc('{grain}', as_of::timestamp)::date, record_id, as_of desc
+        ),
+        {p}periods as (
+          select distinct period, period_end
+          from {p}period_latest
+          where true {user_where}
         ),
         {p}snap as (
           select distinct on (p.period, v.record_id)
@@ -467,7 +477,35 @@ def _base_cte_sql(
         {p}base as (
           select * from {p}snap where true {user_where}
         )"""
-        return cte, ["period"]
+        taint_cte = f""",
+        {p}matched_first as (
+          select record_id, min(as_of) as first_match
+          from {p}visible
+          where true {user_where}
+          group by record_id
+        ),
+        {p}period_matched_first as (
+          select date_trunc('{grain}', as_of::timestamp)::date as period, record_id, min(as_of) as first_match
+          from {p}visible
+          where true {start_bound} {user_where}
+          group by 1, 2
+        ),
+        {p}taint as (
+          select label_id from {p}base
+          union
+          select s.label_id
+          from {p}snap s
+          join {p}matched_first mf on mf.record_id = s.record_id
+          where mf.first_match < s.as_of
+            and not exists (select 1 from {p}base b where b.period = s.period and b.record_id = s.record_id)
+          union
+          select pl.label_id
+          from {p}period_latest pl
+          join {p}period_matched_first pmf on pmf.period = pl.period and pmf.record_id = pl.record_id
+          where pmf.first_match < pl.as_of
+            and not exists (select 1 from {p}periods p where p.period = pl.period)
+        )"""
+        return cte, taint_cte, ["period"]
 
     target_date = as_of_override or spec.as_of
     if target_date:
@@ -489,7 +527,23 @@ def _base_cte_sql(
         {p}base as (
           select * from {p}snap where true {user_where}
         )"""
-        return cte, []
+        taint_cte = f""",
+        {p}matched_first as (
+          select record_id, min(as_of) as first_match
+          from {p}visible
+          where true {user_where}
+          group by record_id
+        ),
+        {p}taint as (
+          select label_id from {p}base
+          union
+          select s.label_id
+          from {p}snap s
+          join {p}matched_first mf on mf.record_id = s.record_id
+          where mf.first_match < s.as_of
+            and not exists (select 1 from {p}base b where b.record_id = s.record_id)
+        )"""
+        return cte, taint_cte, []
 
     cte = f"""
     {p}base as (
@@ -499,7 +553,11 @@ def _base_cte_sql(
         and kind = %(kind)s
         {user_where}
     )"""
-    return cte, []
+    taint_cte = f""",
+    {p}taint as (
+      select label_id from {p}base
+    )"""
+    return cte, taint_cte, []
 
 
 def _aggregate_block(
@@ -560,8 +618,8 @@ def build_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str, dict[str
     params: dict[str, Any] = {"permitted": list(permitted), "kind": spec.kind, "limit": spec.limit}
 
     if spec.compare_to:
-        cur_cte, _ = _base_cte_sql(spec, params, as_of_override=spec.as_of, cte_prefix="cur_")
-        pri_cte, _ = _base_cte_sql(spec, params, as_of_override=spec.compare_to, cte_prefix="pri_")
+        cur_cte, cur_taint, _ = _base_cte_sql(spec, params, as_of_override=spec.as_of, cte_prefix="cur_")
+        pri_cte, pri_taint, _ = _base_cte_sql(spec, params, as_of_override=spec.compare_to, cte_prefix="pri_")
         cur_agg = _aggregate_block(spec, params, prefix="cur_", include_period=False)
         pri_agg = _aggregate_block(spec, params, prefix="pri_", include_period=False)
 
@@ -596,11 +654,14 @@ def build_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str, dict[str
             sel_parts.append(f'p."{col}" as "{col}_prior"')
             if col in additive_names:
                 sel_parts.append(f'(coalesce(c."{col}"::numeric, 0) - coalesce(p."{col}"::numeric, 0)) as "{col}_change"')
+                sel_parts.append(
+                    f'((coalesce(c."{col}"::numeric, 0) - p."{col}"::numeric) / nullif(abs(p."{col}"::numeric), 0)) as "{col}_pct_change"'
+                )
             else:
                 sel_parts.append(f'(c."{col}"::numeric - p."{col}"::numeric) as "{col}_change"')
-            sel_parts.append(
-                f'((c."{col}"::numeric - p."{col}"::numeric) / nullif(abs(p."{col}"::numeric), 0)) as "{col}_pct_change"'
-            )
+                sel_parts.append(
+                    f'((c."{col}"::numeric - p."{col}"::numeric) / nullif(abs(p."{col}"::numeric), 0)) as "{col}_pct_change"'
+                )
         for s_m in spec.share_of_total:
             sel_parts.append(f'c."{s_m}_share" as "{s_m}_share"')
         sel_parts.append("coalesce(c.row_count, 0)::int as row_count")
@@ -631,17 +692,17 @@ def build_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str, dict[str
         limit %(limit)s
         """
         labels_sql = f"""
-        with {cur_cte}, {pri_cte}
+        with {cur_cte}{cur_taint}, {pri_cte}{pri_taint}
         select coalesce(array_agg(distinct label_id), '{{}}'::int[]) as label_ids
         from (
-          select label_id from cur_base
+          select label_id from cur_taint
           union all
-          select label_id from pri_base
+          select label_id from pri_taint
         ) u
         """
         return data_sql.strip(), labels_sql.strip(), params
 
-    base_cte, extra_dims = _base_cte_sql(spec, params)
+    base_cte, taint_cte, extra_dims = _base_cte_sql(spec, params)
     include_period = bool(extra_dims)
     agg_ctes = _aggregate_block(spec, params, include_period=include_period)
 
@@ -669,9 +730,9 @@ def build_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str, dict[str
     limit %(limit)s
     """
     labels_sql = f"""
-    with {base_cte}
+    with {base_cte}{taint_cte}
     select coalesce(array_agg(distinct label_id), '{{}}'::int[]) as label_ids
-    from base
+    from taint
     """
     return data_sql.strip(), labels_sql.strip(), params
 
