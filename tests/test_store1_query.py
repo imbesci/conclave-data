@@ -959,6 +959,10 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
             out = non_null + nulls
         return out[: spec.limit]
 
+    def _replaced_by(history: list[dict], rec: dict, day: dt.date) -> bool:
+        """The record had a newer snapshot by that day, whatever its label: the older one no longer counts."""
+        return any(h["record_id"] == rec["record_id"] and rec["as_of"] < h["as_of"] <= day for h in history)
+
     def _eval_side(current: list[dict], history: list[dict], spec: query_engine.QuerySpec, permitted: set[int], target_as_of: str | None):
         if target_as_of is None:
             base = [r for r in current if r["kind"] == spec.kind and r["label_id"] in permitted and _matches(r, spec)]
@@ -970,6 +974,7 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
             prev = latest.get(r["record_id"])
             if prev is None or r["as_of"] > prev["as_of"]:
                 latest[r["record_id"]] = r
+        latest = {rid: r for rid, r in latest.items() if not _replaced_by(history, r, cutoff)}
         base = [r for r in latest.values() if _matches(r, spec)]
         base_ids = {r["record_id"] for r in base}
         taint = {r["label_id"] for r in base}
@@ -1043,6 +1048,10 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
                     fm = p_first_match.get(key)
                     if fm is None or r["as_of"] < fm:
                         p_first_match[key] = r["as_of"]
+            p_latest = {
+                k: (p_end, r) for k, (p_end, r) in p_latest.items()
+                if not _replaced_by(history, r, min(p_end, end_d) if end_d else p_end)
+            }
             periods: dict[dt.date, dt.date] = {}
             for (p_start, _rid), (p_end, rec) in p_latest.items():
                 if _matches(rec, spec):
@@ -1062,7 +1071,10 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
                         prev = snap.get(r["record_id"])
                         if prev is None or r["as_of"] > prev["as_of"]:
                             snap[r["record_id"]] = r
+                day = min(p_end, end_d) if end_d else p_end
                 for rid, rec in snap.items():
+                    if _replaced_by(history, rec, day):
+                        continue
                     if _matches(rec, spec):
                         base.append({**rec, "period": p_start.isoformat()})
                         taint.add(rec["label_id"])
@@ -1272,8 +1284,6 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
 
 
 
-
-
 async def test_a19_a_cut_result_says_that_there_is_more(core, stack, shared_room, new_task):
     """A19: 1 of several issuers must never pass for all of them. A20: a number too large is a plain message."""
     ask = {
@@ -1294,3 +1304,134 @@ async def test_a19_a_cut_result_says_that_there_is_more(core, stack, shared_room
 
     with pytest.raises(QueryError, match="too large"):
         parse_spec({**ask, "filters": [{"field": "exposure", "op": "gt", "value": 10**400}]})
+
+
+_HISTORY = """insert into record_history (record_id, as_of, kind, title, body, label_id) values (%s, %s, 'position', %s, %s, %s)"""
+
+
+@pytest.fixture
+async def positions(stack):
+    """A store holding no positions but the test's own, undone afterwards."""
+    import psycopg
+    from psycopg.rows import dict_row
+
+    from tests.conftest import BASE, PREFIX
+
+    async with await psycopg.AsyncConnection.connect(f"{BASE}/{PREFIX}_store1", row_factory=dict_row) as conn:
+        try:
+            await conn.execute("delete from record_history where kind = 'position'")
+            await conn.execute("delete from record where kind = 'position'")
+            yield conn
+        finally:
+            await conn.rollback()
+
+
+async def _positions(conn, permitted, **extra):
+    from store1_mcp import query_engine
+
+    measures = extra.pop("measures", [{"name": "total", "op": "sum", "field": "notional"}])
+    spec = query_engine.parse_spec({"kind": "position", "measures": measures, **extra})
+    return await query_engine.execute_query(conn, spec, permitted)
+
+
+async def test_an_old_open_figure_never_stands_in_for_a_newer_hidden_one(positions):
+    """A record that moved behind a wall in September isn't in the totals from September on, as in the current table."""
+    conn, room, wall = positions, 9101, 9102
+    steps = [("falcon", "2026-06-30", 100, room), ("falcon", "2026-09-15", 500, wall)]
+    steps += [("harbor", d, 50, room) for d in ("2026-06-30", "2026-09-30", "2026-12-31")]
+    for rid, day, notional, label in steps:
+        await conn.execute(_HISTORY, (rid, day, rid, json.dumps({"issuer": rid, "notional": notional}), label))
+
+    assert (await _positions(conn, [room], as_of="2026-06-30"))["rows"][0]["total"] == 150
+    assert (await _positions(conn, [room], as_of="2026-09-14"))["rows"][0]["total"] == 150  # still open the day before
+    later = await _positions(conn, [room], as_of="2026-12-31")
+    assert (later["rows"][0]["total"], later["contributing_labels"]) == (50, [room])
+    assert (await _positions(conn, [room, wall], as_of="2026-12-31"))["rows"][0]["total"] == 550
+
+    moved = (await _positions(conn, [room], as_of="2026-12-31", compare_to="2026-06-30"))["rows"][0]
+    assert (moved["total"], moved["total_prior"], moved["total_change"]) == (50, 150, -100)
+
+    async def series(grain, **extra):
+        return {r["period"]: r["total"] for r in (await _positions(conn, [room], series_by=grain, **extra))["rows"]}
+
+    assert await series("quarter") == {"2026-04-01": 150, "2026-07-01": 50, "2026-10-01": 50}
+    # A series that ends before the move doesn't say that something changed afterwards.
+    assert await series("quarter", end_date="2026-09-14") == {"2026-04-01": 150}
+
+    # Moved back into the open: it counts again from that day. Taken out of the history: the older one runs on.
+    await conn.execute(_HISTORY, ("falcon", "2026-12-01", "falcon", json.dumps({"notional": 70}), room))
+    assert (await _positions(conn, [room], as_of="2026-12-31"))["rows"][0]["total"] == 120
+    await conn.execute("delete from record_history where record_id = 'falcon' and as_of > '2026-06-30'")
+    assert (await _positions(conn, [room], as_of="2026-12-31"))["rows"][0]["total"] == 150
+
+
+async def test_the_date_a_snapshot_was_replaced_is_kept_for_any_order_and_filled_in_for_old_rows(positions):
+    from importlib import resources
+
+    conn = positions
+
+    async def dates():
+        rows = await (await conn.execute("select as_of, superseded_on from record_history where record_id = 'x' order by 1")).fetchall()
+        return [(str(r["as_of"]), r["superseded_on"] and str(r["superseded_on"])) for r in rows]
+
+    # As the loader, which row-level security applies to.
+    await conn.execute("set local role conclave_ingest")
+    for day in ("2026-03-01", "2026-01-01", "2026-02-01"):
+        await conn.execute(_HISTORY, ("x", day, "x", "{}", 1))
+    linked = [("2026-01-01", "2026-02-01"), ("2026-02-01", "2026-03-01"), ("2026-03-01", None)]
+    assert await dates() == linked
+    await conn.execute("update record_history set as_of = '2026-04-01' where record_id = 'x' and as_of = '2026-02-01'")
+    assert await dates() == [("2026-01-01", "2026-03-01"), ("2026-03-01", "2026-04-01"), ("2026-04-01", None)]
+    await conn.execute("update record_history set as_of = '2026-02-01' where record_id = 'x' and as_of = '2026-04-01'")
+    await conn.execute("reset role")
+
+    await conn.execute("update record_history set superseded_on = null")
+    migration = resources.files("store1_mcp").joinpath("migrations/0007_history_superseded_on.sql").read_text()
+    await conn.execute(migration)
+    assert await dates() == linked
+    forced = await (await conn.execute("select relforcerowsecurity from pg_class where relname = 'record_history'")).fetchone()
+    assert forced["relforcerowsecurity"] is True
+
+
+async def test_a_figure_written_as_text_counts_and_one_that_is_no_number_is_named(positions):
+    conn, room = positions, 9101
+    figures = {"a": 100, "b": "250.5", "c": " 1e2 ", "d": "n/a", "e": "1,200", "f": None, "g": "9" * 400}
+    for rid, notional in figures.items():
+        body = json.dumps({"issuer": rid, "notional": notional, "pnl": 1})
+        await conn.execute(
+            "insert into record (record_id, kind, title, body, label_id) values (%s, 'position', %s, %s, %s)", (rid, rid, body, room)
+        )
+        await conn.execute(_HISTORY, (rid, "2026-06-30", rid, body, room))
+    for extra in ({}, {"as_of": "2026-12-31"}, {"series_by": "quarter"}, {"compare_to": "2026-06-30"}):
+        res = await _positions(conn, [room], **extra)
+        assert res["rows"][0]["total"] == 450.5
+        assert "Not in the figures: 4 of 7 matching records have no usable notional figure." in res["plain_query"]
+        assert res["evidence"]["missing"] == {"notional": 4}
+    big = await _positions(conn, [room], filters=[{"field": "notional", "op": "gte", "value": 200}])
+    assert big["rows"][0]["total"] == 250.5 and "Not in the figures" not in big["plain_query"]
+    assert "Not in" not in (await _positions(conn, [room], measures=[{"name": "p", "op": "sum", "field": "pnl"}]))["plain_query"]
+    assert "Not in" not in (await _positions(conn, [9999]))["plain_query"]  # nothing about records the room can't see
+
+
+async def test_the_simple_sum_says_how_many_figures_it_left_out(core, stack, shared_room, new_task):
+    import psycopg
+
+    from tests.conftest import BASE, PREFIX
+    from tests.test_data_plane import body as items
+    from tests.test_data_plane import call
+
+    with psycopg.connect(f"{BASE}/{PREFIX}_store1", autocommit=True) as admin:
+        label = admin.execute("select label_id from record where kind = 'exposure' limit 1").fetchone()[0]
+        try:
+            for rid, value in (("txt-1", "250"), ("txt-2", "n/a")):
+                admin.execute(
+                    "insert into record (record_id, kind, title, body, label_id) values (%s, 'exposure', %s, %s, %s)",
+                    (rid, rid, json.dumps({"issuer": "Text Co", "exposure": value}), label),
+                )
+            res = await call(core, stack, new_task(shared_room, "ana"), "store1.aggregate",
+                             {"kind": "exposure", "sum_field": "exposure", "group_by": "issuer"})  # fmt: skip
+        finally:
+            admin.execute("delete from record where record_id like 'txt-%'")
+    groups = {g["group"]: g for g in items(res)["items"]}
+    assert (groups["Text Co"]["total"], groups["Text Co"]["count"], groups["Text Co"]["missing"]) == (250, 2, 1)
+    assert all("missing" not in g for name, g in groups.items() if name != "Text Co")

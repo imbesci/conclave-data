@@ -38,6 +38,7 @@ from .query_engine import (
     SERIES_GRAINS,
     QueryError,
     execute_query,
+    num_json,
     parse_spec,
 )
 
@@ -145,6 +146,7 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
         name="aggregate",
         description="Simple sum of one numeric field over records of one kind, grouped by one field. "
         f"sum_field: {sorted(ALLOWED_FIELDS)}; group_by: {sorted(ALLOWED_GROUPS)}. "
+        "missing in a group counts records whose figure is not a number, so they are not in its total. "
         "Use store1.query instead when you need filters, multiple measures, ratios, share of total, sorting, limits, or history.",
     )
     async def aggregate(kind: str, sum_field: str, group_by: str) -> CallToolResult:
@@ -159,8 +161,9 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
                 await conn.execute(
                     f"""
                     select body->>'{group_by}' as grp,
-                           sum((body->>'{sum_field}')::numeric) as total,
+                           sum({num_json(sum_field)}) as total,
                            count(*) as n,
+                           count(*) - count({num_json(sum_field)}) as missing,
                            array_agg(distinct label_id) as label_ids
                     from record
                     where label_id = any(%s::int[]) and kind = %s and body ? %s
@@ -173,6 +176,8 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
         groups = [
             {"group": r["grp"],
              "total": float(r["total"]) if isinstance(r["total"], Decimal) else r["total"], "count": r["n"],
+             # Records of the group whose figure isn't a number: counted, but not in the total.
+             **({"missing": r["missing"]} if r["missing"] else {}),
              "label_ids": r["label_ids"]}
             for r in rows
         ]
@@ -182,7 +187,7 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             "kind": "sql_aggregate",
             "title": f"SUM({sum_field}) on {kind} grouped by {group_by}",
             "sql": (
-                f"SELECT body->>'{group_by}' AS grp, SUM((body->>'{sum_field}')::numeric) AS total, COUNT(*) AS n "
+                f"SELECT body->>'{group_by}' AS grp, SUM({num_json(sum_field)}) AS total, COUNT(*) AS n "
                 f"FROM record WHERE label_id = ANY($permitted) AND kind = '{kind}' AND body ? '{sum_field}' "
                 "GROUP BY 1 ORDER BY 2 DESC NULLS LAST"
             ),

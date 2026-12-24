@@ -14,6 +14,10 @@ Security & governance invariants:
 * Contributing label IDs are unioned across EVERY visible row that entered the aggregation (before HAVING
   and LIMIT, and across both dates for `compare_to`), so rankings, shares, ratios, and empty HAVING results
   never drop taint.
+* A snapshot counts only for the dates it was the record's state. `record_history.superseded_on` holds the date of the
+  record's next snapshot whatever its label, so a record that moved behind a wall drops out from that date, exactly
+  as it does when the current table is read, and an older open figure never stands in for a newer hidden one.
+* Records without a usable number in a measured field are counted and named in the answer, never dropped in silence.
 * Hidden rows never enter the query, cannot trigger type casts or divide-by-zero errors, and cannot be
   inferred by comparing filtered totals.
 
@@ -65,8 +69,17 @@ class FieldSpec:
     groupable: bool = True
 
 
-def _num_json(key: str) -> str:
-    return f"(case when jsonb_typeof(body->'{key}') = 'number' then (body->>'{key}')::numeric end)"
+# Loaders sometimes write a figure as text ("250000000"). Plain numbers in text count; anything else ("n/a", "1,200",
+# "$5m") is no usable number. The lengths are bounded so a value can't grow past what a float holds.
+_NUMBER_TEXT = r"^ *[+-]?[0-9]{1,40}(\.[0-9]{1,40})?([eE][+-]?[0-9]{1,2})? *$"
+
+
+def num_json(key: str) -> str:
+    """SQL for a figure in ``body``: its number, or null when it is missing or not a number. ``key`` is allow-listed."""
+    return (
+        f"(case jsonb_typeof(body->'{key}') when 'number' then (body->>'{key}')::numeric "
+        f"when 'string' then case when body->>'{key}' ~ '{_NUMBER_TEXT}' then (body->>'{key}')::numeric end end)"
+    )
 
 
 CATALOG: dict[str, FieldSpec] = {
@@ -78,10 +91,10 @@ CATALOG: dict[str, FieldSpec] = {
     "desk": FieldSpec("desk", "text", "body->>'desk'", "Desk"),
     "rating": FieldSpec("rating", "text", "body->>'rating'", "Rating"),
     "summary": FieldSpec("summary", "text", "body->>'summary'", "Summary", groupable=False),
-    "exposure": FieldSpec("exposure", "number", _num_json("exposure"), "Exposure", groupable=False),
-    "limit": FieldSpec("limit", "number", _num_json("limit"), "Limit", groupable=False),
-    "notional": FieldSpec("notional", "number", _num_json("notional"), "Notional", groupable=False),
-    "pnl": FieldSpec("pnl", "number", _num_json("pnl"), "P&L", groupable=False),
+    "exposure": FieldSpec("exposure", "number", num_json("exposure"), "Exposure", groupable=False),
+    "limit": FieldSpec("limit", "number", num_json("limit"), "Limit", groupable=False),
+    "notional": FieldSpec("notional", "number", num_json("notional"), "Notional", groupable=False),
+    "pnl": FieldSpec("pnl", "number", num_json("pnl"), "P&L", groupable=False),
     "as_of": FieldSpec("as_of", "date", "as_of", "As of"),
 }
 
@@ -437,33 +450,34 @@ def _base_cte_sql(
     if spec.series_by:
         grain = spec.series_by  # allow-listed literal: day | month | quarter
         period_span = {"day": "1 day", "month": "1 month", "quarter": "3 months"}[grain]
+        period_end = f"(date_trunc('{grain}', as_of::timestamp) + interval '{period_span}' - interval '1 day')::date"
         end_bound = ""
         if spec.end_date:
             params[f"{p}end_date"] = _parse_date(spec.end_date, "end_date")
             end_bound = f"and as_of <= %({p}end_date)s"
+            # The last period stops at the end date: what happened after it is not part of this answer.
+            period_end = f"least({period_end}, %({p}end_date)s::date)"
         start_bound = ""
         if spec.start_date:
             params[f"{p}start_date"] = _parse_date(spec.start_date, "start_date")
             start_bound = f"and as_of >= %({p}start_date)s"
         # Periods are driven only by records whose period-end snapshot in that period satisfies user_where, so
-        # filtered-out records never fabricate phantom periods. Each record's latest visible snapshot as of every
-        # active period end is then carried forward and filtered by user_where.
+        # filtered-out records never fabricate phantom periods. The snapshot that was each record's state at every
+        # active period end is then carried forward and filtered by user_where. A snapshot that something newer had
+        # replaced by then is left out, also when the newer one is hidden.
         cte = f"""
         {p}visible as (
-          select record_id, as_of, kind, title, body, label_id
+          select record_id, as_of, superseded_on, kind, title, body, label_id
           from record_history
           where label_id = any(%(permitted)s::int[])
             and kind = %(kind)s
             {end_bound}
         ),
         {p}period_latest as (
-          select distinct on (date_trunc('{grain}', as_of::timestamp)::date, record_id)
-                 date_trunc('{grain}', as_of::timestamp)::date as period,
-                 (date_trunc('{grain}', as_of::timestamp) + interval '{period_span}' - interval '1 day')::date as period_end,
+          select date_trunc('{grain}', as_of::timestamp)::date as period, {period_end} as period_end,
                  record_id, as_of, kind, title, body, label_id
           from {p}visible
-          where true {start_bound}
-          order by date_trunc('{grain}', as_of::timestamp)::date, record_id, as_of desc
+          where (superseded_on is null or superseded_on > {period_end}) {start_bound}
         ),
         {p}periods as (
           select distinct period, period_end
@@ -471,11 +485,9 @@ def _base_cte_sql(
           where true {user_where}
         ),
         {p}snap as (
-          select distinct on (p.period, v.record_id)
-                 v.record_id, v.as_of, v.kind, v.title, v.body, v.label_id, p.period
+          select v.record_id, v.as_of, v.kind, v.title, v.body, v.label_id, p.period
           from {p}periods p
-          join {p}visible v on v.as_of <= p.period_end
-          order by p.period, v.record_id, v.as_of desc
+          join {p}visible v on v.as_of <= p.period_end and (v.superseded_on is null or v.superseded_on > p.period_end)
         ),
         {p}base as (
           select * from {p}snap where true {user_where}
@@ -515,17 +527,16 @@ def _base_cte_sql(
         params[f"{p}as_of"] = _parse_date(target_date, "as_of")
         cte = f"""
         {p}visible as (
-          select record_id, as_of, kind, title, body, label_id
+          select record_id, as_of, superseded_on, kind, title, body, label_id
           from record_history
           where label_id = any(%(permitted)s::int[])
             and kind = %(kind)s
             and as_of <= %({p}as_of)s
         ),
         {p}snap as (
-          select distinct on (record_id)
-                 record_id, as_of, kind, title, body, label_id
+          select record_id, as_of, kind, title, body, label_id
           from {p}visible
-          order by record_id, as_of desc
+          where superseded_on is null or superseded_on > %({p}as_of)s
         ),
         {p}base as (
           select * from {p}snap where true {user_where}
@@ -740,6 +751,38 @@ def build_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str, dict[str
     return data_sql.strip(), labels_sql.strip(), params
 
 
+def measured_fields(spec: QuerySpec) -> list[str]:
+    """The number fields the figures are made of, each once."""
+    used = [f for m in spec.measures if not m.op.startswith("count") for f in (m.field, m.weight_field) if f]
+    return list(dict.fromkeys(used))
+
+
+def missing_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, dict[str, Any]]:
+    """Build ``(sql, params)`` counting matching records and, per measured field, those without a usable number."""
+    params: dict[str, Any] = {"permitted": list(permitted), "kind": spec.kind}
+    if spec.compare_to:
+        cur_cte, _, _ = _base_cte_sql(spec, params, as_of_override=spec.as_of, cte_prefix="cur_")
+        pri_cte, _, _ = _base_cte_sql(spec, params, as_of_override=spec.compare_to, cte_prefix="pri_")
+        ctes = f"{cur_cte}, {pri_cte}"
+        rows = "(select record_id, body from cur_base union all select record_id, body from pri_base) r"
+    else:
+        ctes, _, _ = _base_cte_sql(spec, params)
+        rows = "base"
+    counts = "".join(
+        f', count(distinct record_id) filter (where {CATALOG[f].sql_expr} is null)::int as "{f}"' for f in measured_fields(spec)
+    )
+    return f"with {ctes} select count(distinct record_id)::int as records{counts} from {rows}", params
+
+
+def _missing_words(missing: dict[str, int], records: int) -> str:
+    parts = [
+        f"{n} of {records} matching {'record' if records == 1 else 'records'} {'has' if n == 1 else 'have'} "
+        f"no usable {CATALOG[f].label if f == 'pnl' else CATALOG[f].label.lower()} figure"
+        for f, n in missing.items()
+    ]
+    return f" Not in the figures: {'; '.join(parts)}."
+
+
 def plain_description(spec: QuerySpec) -> tuple[str, str]:
     """Return ``(title, plain_query)`` describing the query in plain analyst English."""
     kind_plural = {"exposure": "Exposures", "position": "Positions", "deal": "Deals", "memo": "Memos", "note": "Notes"}[spec.kind]
@@ -852,11 +895,17 @@ async def execute_query(conn, spec: QuerySpec, permitted: list[int]) -> dict[str
     lbl_row = await (await conn.execute(labels_sql, params)).fetchone()
     contributing = sorted({int(x) for x in (lbl_row["label_ids"] if lbl_row else []) if x is not None})
     raw_rows = await (await conn.execute(data_sql, params)).fetchall()
+    missing: dict[str, int] = {}
+    if fields := measured_fields(spec):
+        found = await (await conn.execute(*missing_sql(spec, permitted))).fetchone()
+        missing = {f: found[f] for f in fields if found and found[f]}
     more = len(raw_rows) > spec.limit
     rows = [{k: _clean_num(v) for k, v in dict(r).items()} for r in raw_rows[: spec.limit]]
     title, plain = plain_description(spec)
     if more:
         plain += f" Only the first {spec.limit} rows are shown; there are more, so don't add them up or call them all."
+    if missing:
+        plain += _missing_words(missing, found["records"])
     cols = output_columns(spec)
     ref = query_ref(spec)
     evidence: dict[str, Any] = {
@@ -867,6 +916,7 @@ async def execute_query(conn, spec: QuerySpec, permitted: list[int]) -> dict[str
         "columns": cols,
         "rows": rows,
         **({"truncated": True} if more else {}),
+        **({"missing": missing} if missing else {}),
         **({"as_of": spec.as_of} if spec.as_of else {}),
         **({"compare_to": spec.compare_to} if spec.compare_to else {}),
         **({"series_by": spec.series_by} if spec.series_by else {}),
