@@ -589,7 +589,7 @@ def build_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str, dict[str
         )"""
             from_clause = "from compare_keys k left join cur_enriched c on true left join pri_enriched p on true"
             sel_parts = []
-        additive_names = {m.name for m in spec.measures if m.op in ("sum", "count")}
+        additive_names = {m.name for m in spec.measures if m.op in ("sum", "count", "count_distinct")}
         metric_names = [m.name for m in spec.measures] + [r.name for r in spec.ratios]
         for col in metric_names:
             sel_parts.append(f'c."{col}" as "{col}"')

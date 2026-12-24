@@ -119,7 +119,7 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             ).fetchone()
             chunks = await (
                 await conn.execute(
-                    "select page, text from chunk where doc_id = %s and label_id = any(%s::int[]) order by ord",
+                    "select page, text, label_id from chunk where doc_id = %s and label_id = any(%s::int[]) order by ord",
                     (doc_id, permitted),
                 )
             ).fetchall()
@@ -127,6 +127,7 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             return text_result("no such document", is_error=True)
         full_text = "\n\n".join(c["text"] for c in chunks)
         pages = sorted({c["page"] for c in chunks if c["page"] is not None})
+        chunk_labels = sorted({int(c["label_id"]) for c in chunks if int(c["label_id"]) != int(doc["label_id"])})
         ev: dict = {
             "kind": "passage",
             "doc_id": doc["doc_id"],
@@ -147,7 +148,7 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
         }
         if pages:
             item["pages"] = len(pages)
-        return await labeled_result(call, core, SERVER, [item])
+        return await labeled_result(call, core, SERVER, [item], extra_label_ids=chunk_labels)
 
     @server.tool(name="export", description="Export documents as a markdown artifact for a sandbox to load. Returns the artifact id.")
     async def export(doc_ids: list[str], name: str = "documents.md") -> CallToolResult:
@@ -165,7 +166,7 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             ).fetchall()
             chunks = await (
                 await conn.execute(
-                    "select doc_id, text from chunk where doc_id = any(%s) and label_id = any(%s::int[]) order by doc_id, ord",
+                    "select doc_id, text, label_id from chunk where doc_id = any(%s) and label_id = any(%s::int[]) order by doc_id, ord",
                     (doc_ids, permitted),
                 )
             ).fetchall()
@@ -176,7 +177,7 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             body = "\n\n".join(c["text"] for c in chunks if c["doc_id"] == d["doc_id"])
             parts.append(f"# {d['title']}\n\n<!-- {d['doc_id']} -->\n\n{body}\n")
         data = "\n".join(parts).encode()
-        label_ids = sorted({d["label_id"] for d in docs})
+        label_ids = sorted({int(d["label_id"]) for d in docs} | {int(c["label_id"]) for c in chunks})
         uri = await artifacts.put(call.claims.space, call.claims.epoch, name, data)
         artifact_id = await core.create_artifact(
             space_id=call.claims.space, epoch=call.claims.epoch, task_id=call.claims.task_id,

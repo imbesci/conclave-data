@@ -3,24 +3,46 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import threading
 from typing import Any
 
 from conclave_mcp_kit import CoreClient
+from conclave_mcp_kit.stores import connect
 
 log = logging.getLogger("conclave.crm.changes")
 DEFAULT_POLL_SECONDS = 30.0
 
 
-class CrmChangeWatcher:
-    """Polls CRM note ids, digests and ACLs (never note content) and reports additions/changes to core."""
+def state_url() -> str:
+    return (
+        os.environ.get("CRM_STATE_URL")
+        or os.environ.get("STORE1_URL")
+        or "postgresql://conclave_mcp_reader@localhost:5432/conclave_store1"
+    )
 
-    def __init__(self, core: CoreClient, crm: Any) -> None:
+
+class CrmChangeWatcher:
+    """Polls CRM note ids, digests and ACLs (never note content) and reports additions/changes to core.
+
+    Persists its last-seen digest map in Postgres (``crm_change_cursor``) under ``FOR UPDATE SKIP LOCKED`` so
+    restarts never miss edits made during downtime and concurrent replicas never emit duplicate events.
+    """
+
+    def __init__(
+        self,
+        core: CoreClient,
+        crm: Any,
+        *,
+        db_url: str | None = None,
+        consumer: str = "crm-mcp",
+    ) -> None:
         self.core = core
         self.crm = crm
-        self._seen: dict[str, str] | None = None
+        self.db_url = db_url
+        self.consumer = consumer
         self._user_labels: dict[tuple[str, ...], int] = {}
         self._group_labels: dict[tuple[str, ...], int] = {}
 
@@ -38,36 +60,76 @@ class CrmChangeWatcher:
     async def poll(self) -> int:
         """Fetch current note digests and report any added or modified notes.
 
-        The first poll establishes the baseline without emitting historic notes.
+        The first poll for a consumer establishes the persisted baseline without emitting historic notes.
+        If another replica holds the cursor row, this poll returns 0 immediately.
         """
-        items = await self.crm.list_changes()
-        current = {str(it["id"]): str(it["digest"]) for it in items}
-        if self._seen is None:
-            self._seen = current
-            return 0
+        conn = await connect(self.db_url or state_url(), application_name="crm-change-watcher")
+        try:
+            async with conn.transaction():
+                await conn.execute(
+                    """
+                    insert into crm_change_cursor (consumer)
+                    values (%s)
+                    on conflict (consumer) do nothing
+                    """,
+                    (self.consumer,),
+                )
+                cur = await (
+                    await conn.execute(
+                        """
+                        select seen, initialized
+                        from crm_change_cursor
+                        where consumer = %s
+                        for update skip locked
+                        """,
+                        (self.consumer,),
+                    )
+                ).fetchone()
+                if not cur:
+                    return 0
 
-        events: list[dict[str, Any]] = []
-        for it in items:
-            nid = str(it["id"])
-            digest = str(it["digest"])
-            prev = self._seen.get(nid)
-            if prev == digest:
-                continue
-            label_id = await self._label_for(it)
-            events.append(
-                {
-                    "kind": "data.changed",
-                    "ref_id": nid,
-                    "label_ids": [label_id],
-                    "payload": {"store": "crm", "kind": "note", "op": "added" if prev is None else "changed"},
-                }
-            )
-        if not events:
-            self._seen = current
-            return 0
-        recorded = await self.core.emit_events(events)
-        self._seen = current
-        return recorded
+                items = await self.crm.list_changes()
+                current = {str(it["id"]): str(it["digest"]) for it in items}
+                if not cur["initialized"]:
+                    await conn.execute(
+                        """
+                        update crm_change_cursor
+                        set seen = %s::jsonb, initialized = true, updated_at = now()
+                        where consumer = %s
+                        """,
+                        (json.dumps(current), self.consumer),
+                    )
+                    return 0
+
+                seen: dict[str, str] = dict(cur["seen"] or {})
+                events: list[dict[str, Any]] = []
+                for it in items:
+                    nid = str(it["id"])
+                    digest = str(it["digest"])
+                    prev = seen.get(nid)
+                    if prev == digest:
+                        continue
+                    label_id = await self._label_for(it)
+                    events.append(
+                        {
+                            "kind": "data.changed",
+                            "ref_id": nid,
+                            "label_ids": [label_id],
+                            "payload": {"store": "crm", "kind": "note", "op": "added" if prev is None else "changed"},
+                        }
+                    )
+                recorded = await self.core.emit_events(events) if events else 0
+                await conn.execute(
+                    """
+                    update crm_change_cursor
+                    set seen = %s::jsonb, updated_at = now()
+                    where consumer = %s
+                    """,
+                    (json.dumps(current), self.consumer),
+                )
+                return recorded
+        finally:
+            await conn.close()
 
 
 def start_change_watcher(core: CoreClient, crm: Any) -> threading.Event:

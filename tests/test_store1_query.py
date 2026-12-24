@@ -519,6 +519,49 @@ async def test_query_collisions_null_ratio_change_and_timeout(core, stack, new_t
     assert meridian["avg_exp_prior"] is None and meridian["avg_exp_change"] is None
     assert meridian["exp_change"] == meridian["exp"] == 400_000_000  # additive sum still reflects new exposure cleanly
 
+    # 3b. Reverse case (C11): group existed in prior snapshot and exited before current -> avg_exp_change stays None.
+    import os
+    import uuid
+
+    import psycopg
+    from conclave_mcp_kit.stores import labeled_tx
+    from store1_mcp.query_engine import QuerySpec, execute_query
+
+    from tests.conftest import BASE, PREFIX
+
+    tag = uuid.uuid4().hex[:6]
+    credit_lid = core.post(
+        f"{stack['policy'].url}/v1/labels:intern", json={"all_of": ["credit"], "any_of": []}
+    ).json()["label_id"]
+    gone_sector = f"GoneSector-{tag}"
+    exited_id = f"rec-exited-{tag}"
+    try:
+        with psycopg.connect(f"{BASE}/{PREFIX}_store1", autocommit=True) as admin:
+            admin.execute(
+                """insert into record_history (record_id, as_of, kind, title, body, label_id)
+                   values (%s, '2025-12-31', 'exposure', 'Exited Co', %s, %s)""",
+                (exited_id, json.dumps({"issuer": "Exited Co", "sector": gone_sector, "exposure": 400}), credit_lid),
+            )
+        spec_gone = QuerySpec.model_validate(
+            {
+                "kind": "exposure",
+                "filters": [{"field": "sector", "op": "eq", "value": gone_sector}],
+                "group_by": ["sector"],
+                "measures": [{"name": "avg_exp", "op": "avg", "field": "exposure"}],
+                "compare_to": "2025-12-31",
+            }
+        )
+        async with labeled_tx(os.environ["STORE1_URL"], [credit_lid]) as conn:
+            gone_res = await execute_query(conn, spec_gone, [credit_lid])
+        assert len(gone_res["rows"]) == 1
+        gone_row = gone_res["rows"][0]
+        assert gone_row["avg_exp"] is None
+        assert gone_row["avg_exp_prior"] == pytest.approx(400.0)
+        assert gone_row["avg_exp_change"] is None
+    finally:
+        with psycopg.connect(f"{BASE}/{PREFIX}_store1", autocommit=True) as admin:
+            admin.execute("delete from record_history where record_id = %s", (exited_id,))
+
     # 4. QueryCanceled (statement_timeout) surfaces as a clean tool error instead of an unhandled exception.
     import psycopg
     import store1_mcp.server as store1_server
