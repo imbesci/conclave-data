@@ -36,7 +36,8 @@
     {"principal_id": "ana", "role": "division_admin", "scope_id": "credit"},
     {"principal_id": "chloe", "role": "division_admin", "scope_id": "equities"},
     {"principal_id": "elena", "role": "compliance_admin", "scope_id": "*"},
-    {"principal_id": "frank", "role": "platform_admin", "scope_id": "*"}
+    {"principal_id": "frank", "role": "platform_admin", "scope_id": "*"},
+    {"principal_id": "frank", "role": "super_admin", "scope_id": "*"}
   ],
   "spaces": [
     {"space_id": "div-credit", "kind": "division", "name": "Credit Division", "created_by": "ana", "admission": [["credit"]], "barriers": ["public"], "division_id": "credit"},
