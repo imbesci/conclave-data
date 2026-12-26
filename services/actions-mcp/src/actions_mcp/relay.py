@@ -27,6 +27,7 @@ from pathlib import Path
 import httpx
 import psycopg
 from conclave_contracts import tool_matches
+from conclave_mcp_kit import service_headers
 from conclave_mcp_kit.stores import connect_sync
 
 from .server import digest, outbox_url, scan_outbound_dlp
@@ -59,11 +60,7 @@ def _tool_for_kind(kind: str) -> str:
 
 
 def _relay_headers() -> dict[str, str]:
-    if os.environ.get("CONCLAVE_SERVICE_AUTH") == "k8s":
-        token = Path(os.environ.get("CONCLAVE_PROJECTED_TOKEN", "/var/run/secrets/conclave/token")).read_text().strip()
-    else:
-        token = os.environ.get("CONCLAVE_SERVICE_TOKEN", "dev-service-token")
-    return {"Authorization": f"Bearer {token}", "X-Conclave-Service": "actions-relay"}
+    return service_headers("actions-relay")
 
 
 def _fetch_runtime_config() -> dict | None:

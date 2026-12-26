@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import os
 import threading
 from typing import Any
 
-from conclave_mcp_kit import CoreClient
+from conclave_mcp_kit import CoreClient, start_poll_loop
 from conclave_mcp_kit.stores import connect
 
 log = logging.getLogger("conclave.crm.changes")
@@ -134,22 +133,10 @@ class CrmChangeWatcher:
 
 def start_change_watcher(core: CoreClient, crm: Any) -> threading.Event:
     """Run ``CrmChangeWatcher.poll`` on a light background interval while crm-mcp runs."""
-    stop = threading.Event()
-    interval = float(os.environ.get("CONCLAVE_CHANGE_POLL_SECONDS", str(DEFAULT_POLL_SECONDS)))
-    if interval <= 0:
-        return stop
     watcher = CrmChangeWatcher(core, crm)
-
-    def _run() -> None:
-        async def _loop() -> None:
-            while not stop.is_set():
-                try:
-                    await watcher.poll()
-                except Exception as exc:  # noqa: BLE001 - retry on next tick
-                    log.warning("crm change poll failed: %s", exc)
-                await asyncio.to_thread(stop.wait, interval)
-
-        asyncio.run(_loop())
-
-    threading.Thread(target=_run, name="crm-change-watcher", daemon=True).start()
-    return stop
+    return start_poll_loop(
+        "crm-change-watcher",
+        watcher.poll,
+        default_interval=DEFAULT_POLL_SECONDS,
+        logger=log,
+    )
