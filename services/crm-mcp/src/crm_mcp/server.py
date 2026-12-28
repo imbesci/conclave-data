@@ -178,7 +178,11 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
         permitted = set((await core.epoch(call.claims.space, call.claims.epoch, max_age=0)).permitted_label_ids)
         return [_format_note(n, lid) for n, lid in labeled if lid in permitted]
 
-    @server.tool(name="search", description="Search client call and meeting notes.")
+    @server.tool(
+        name="search",
+        description="Search notes of client calls and meetings: what a client or investor said, asked for or was told, and "
+        "the history of the relationship. Returns whole notes. Use it to prepare for a call.",
+    )
     async def search(query: str = "", limit: int = 10) -> CallToolResult:
         try:
             call = await guard.check("search")
@@ -193,7 +197,7 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
         items = (await shared(per_user, call))[:limit]
         return await labeled_result(call, core, SERVER, items)
 
-    @server.tool(name="get", description="Fetch one client note by id.")
+    @server.tool(name="get", description="Read one client call or meeting note by its id, such as one that is cited. Search returns whole notes already.")
     async def get(note_id: str) -> CallToolResult:
         try:
             call = await guard.check("get")

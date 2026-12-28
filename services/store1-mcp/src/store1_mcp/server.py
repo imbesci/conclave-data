@@ -102,7 +102,12 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
         ready=lambda: connect_sync(store_url()).close(),
     )
 
-    @server.tool(name="search", description="Full-text search over warehouse records. kind: exposure, position, deal, memo, note.")
+    @server.tool(
+        name="search",
+        description="Full-text search over the firm's data warehouse for records of a company, issuer, deal or position. "
+        "Returns records with their ids. For totals, rankings, breakdowns or changes over time use the query tool instead. "
+        "kind: exposure, position, deal, memo, note.",
+    )
     async def search(query: str, kind: str | None = None, limit: int = 10) -> CallToolResult:
         try:
             call = await guard.check("search")
@@ -126,7 +131,7 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             ).fetchall()
         return await labeled_result(call, core, SERVER, [_item(r, query=query.strip()) for r in rows])
 
-    @server.tool(name="get", description="Fetch one warehouse record by id.")
+    @server.tool(name="get", description="Read one warehouse record by its id, such as one that is cited. Search returns whole records already.")
     async def get(record_id: str) -> CallToolResult:
         try:
             call = await guard.check("get")
@@ -149,7 +154,7 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
         description="Simple sum of one numeric field over records of one kind, grouped by one field. "
         f"sum_field: {sorted(ALLOWED_FIELDS)}; group_by: {sorted(ALLOWED_GROUPS)}. "
         "missing in a group counts records whose figure is not a number, so they are not in its total. "
-        "Use store1.query instead when you need filters, multiple measures, ratios, share of total, sorting, limits, or history.",
+        "Use the query tool instead when you need filters, multiple measures, ratios, share of total, sorting, limits, or history.",
     )
     async def aggregate(kind: str, sum_field: str, group_by: str) -> CallToolResult:
         try:
@@ -209,6 +214,8 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
     @server.tool(
         name="query",
         description=(
+            "Answer a question of figures from the firm's data warehouse: portfolio and loan book totals, concentration, limit "
+            "utilization, top holdings, breakdowns by sector, rating or issuer, and changes over time. "
             "Flexible analytical query over warehouse records with typed filters, multiple measures, ratios of totals, "
             "share of total, HAVING conditions on totals, sorting, limits, and point-in-time/time-series/period-over-period history. "
             f"kind: {sorted(ALLOWED_KINDS)}. "
@@ -287,7 +294,8 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
 
     @server.tool(
         name="export",
-        description="Export matching records as a CSV artifact for a sandbox to load. Returns the artifact id, not the rows.",
+        description="Export matching warehouse records as a CSV artifact that the sandbox can load, for charts, models or "
+        "analysis in Python over many rows. Returns the artifact id, not the rows.",
     )
     async def export(query: str, kind: str | None = None, name: str = "store1-export.csv") -> CallToolResult:
         try:

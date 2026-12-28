@@ -151,7 +151,7 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
 
     @server.tool(
         name="email_send",
-        description="Email people in the firm (principal ids). Needs the requester's approval; recipients must be "
+        description="Send an email to people in the firm (principal ids), to notify a colleague or team or share a result. Needs the requester's approval; recipients must be "
         "able to read everything this task has used.",
     )
     async def email_send(to: list[str], subject: str, body: str) -> CallToolResult:

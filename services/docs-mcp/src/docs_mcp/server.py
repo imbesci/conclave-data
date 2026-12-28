@@ -54,7 +54,13 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
         ready=lambda: connect_sync(store_url()).close(),
     )
 
-    @server.tool(name="search", description="Semantic search over document passages. Returns the best k passages.")
+    @server.tool(
+        name="search",
+        description="Search the firm's document library by meaning, such as research reports, investment and credit memos, credit "
+        "reviews, board packs, playbooks and outlooks. Returns the best k passages with their document ids. Start here for "
+        "what the firm has written on a subject. Not for files people uploaded to this conversation, nor for figures that "
+        "the data warehouse holds.",
+    )
     async def search(query: str, k: int = 8) -> CallToolResult:
         try:
             call = await guard.check("search")
@@ -105,7 +111,11 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             items.append(item)
         return await labeled_result(call, core, SERVER, items)
 
-    @server.tool(name="read", description="Read a whole document by id.")
+    @server.tool(
+        name="read",
+        description="Read one whole document of the firm's library by the doc_id that search returned. Use it when passages "
+        "aren't enough: full terms, tables, or the context of a statement.",
+    )
     async def read(doc_id: str) -> CallToolResult:
         try:
             call = await guard.check("read")
@@ -152,7 +162,11 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             item["pages"] = len(pages)
         return await labeled_result(call, core, SERVER, [item], extra_label_ids=chunk_labels)
 
-    @server.tool(name="export", description="Export documents as a markdown artifact for a sandbox to load. Returns the artifact id.")
+    @server.tool(
+        name="export",
+        description="Export library documents as one markdown artifact that the sandbox can load, to work through long or "
+        "many documents in Python. Returns the artifact id, not the text.",
+    )
     async def export(doc_ids: list[str], name: str = "documents.md") -> CallToolResult:
         try:
             call = await guard.check("export")
