@@ -457,14 +457,20 @@ def _base_cte_sql(
             end_bound = f"and as_of <= %({p}end_date)s"
             # The last period stops at the end date: what happened after it is not part of this answer.
             period_end = f"least({period_end}, %({p}end_date)s::date)"
-        start_bound = ""
+        start_bound = period_bound = ""
+        first_period = "min(period)"
         if spec.start_date:
             params[f"{p}start_date"] = _parse_date(spec.start_date, "start_date")
             start_bound = f"and as_of >= %({p}start_date)s"
+            start_period = f"date_trunc('{grain}', %({p}start_date)s::timestamp)::date"
+            period_bound = f"where period >= {start_period}"
+            first_period = f"greatest(min(period), {start_period})"
+        params[f"{p}today"] = dt.date.today()
         # Periods are driven only by records whose period-end snapshot in that period satisfies user_where, so
-        # filtered-out records never fabricate phantom periods. The snapshot that was each record's state at every
-        # active period end is then carried forward and filtered by user_where. A snapshot that something newer had
-        # replaced by then is left out, also when the newer one is hidden.
+        # filtered-out records never fabricate phantom periods. The periods between the first and the last of those are
+        # listed too, as nothing new in a period doesn't mean no figures, but none that is still to come. The snapshot
+        # that was each record's state at every period end is then carried forward and filtered by user_where. A
+        # snapshot that something newer had replaced by then is left out, also when the newer one is hidden.
         cte = f"""
         {p}visible as (
           select record_id, as_of, superseded_on, kind, title, body, label_id
@@ -477,12 +483,22 @@ def _base_cte_sql(
           select date_trunc('{grain}', as_of::timestamp)::date as period, {period_end} as period_end,
                  record_id, as_of, kind, title, body, label_id
           from {p}visible
-          where (superseded_on is null or superseded_on > {period_end}) {start_bound}
+          where (superseded_on is null or superseded_on > {period_end})
         ),
-        {p}periods as (
+        {p}driven as (
           select distinct period, period_end
           from {p}period_latest
           where true {user_where}
+        ),
+        {p}periods as (
+          select period, period_end from {p}driven {period_bound}
+          union
+          select as_of as period, {period_end} as period_end
+          from (
+            select generate_series({first_period}::timestamp, least(max(period), %({p}today)s::date)::timestamp,
+                                   interval '{period_span}')::date as as_of
+            from {p}driven
+          ) between_them
         ),
         {p}snap as (
           select v.record_id, v.as_of, v.kind, v.title, v.body, v.label_id, p.period
@@ -517,7 +533,7 @@ def _base_cte_sql(
           select pl.label_id
           from {p}period_latest pl
           join {p}period_matched_first pmf on pmf.period = pl.period and pmf.record_id = pl.record_id
-          where pmf.first_match < pl.as_of
+          where pmf.first_match < pl.as_of {start_bound}
             and not exists (select 1 from {p}periods p where p.period = pl.period)
         )"""
         return cte, taint_cte, ["period"]
@@ -904,6 +920,12 @@ async def execute_query(conn, spec: QuerySpec, permitted: list[int]) -> dict[str
     more = len(raw_rows) > spec.limit
     rows = [{k: _clean_num(v) for k, v in dict(r).items()} for r in raw_rows[: spec.limit]]
     title, plain = plain_description(spec)
+    if spec.series_by:
+        # Said of every series: whether it applies would depend on records that aren't in the answer.
+        plain += (
+            f" Each {spec.series_by} shows the figures as they stood at its end, also when nothing new was booked in it."
+            " Periods after the latest new snapshot, or still to come without one, are not listed, which doesn't mean that there is nothing: use as_of for those."
+        )
     if more:
         plain += f" Only the first {spec.limit} rows are shown; there are more, so don't add them up or call them all."
     if missing:

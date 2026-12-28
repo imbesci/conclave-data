@@ -1033,18 +1033,16 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
                 r for r in history
                 if r["kind"] == spec.kind and r["label_id"] in perm and (end_d is None or r["as_of"] <= end_d)
             ]
-            # Latest snapshot per (period, record_id) within [start_date, end_date]
+            # Latest snapshot per (period, record_id) up to end_date
             p_latest: dict[tuple[dt.date, str], tuple[dt.date, dict]] = {}
             p_first_match: dict[tuple[dt.date, str], dt.date] = {}
             for r in visible:
-                if start_d is not None and r["as_of"] < start_d:
-                    continue
                 p_start, p_end = _period_bounds(r["as_of"], grain)
                 key = (p_start, r["record_id"])
                 prev = p_latest.get(key)
                 if prev is None or r["as_of"] > prev[1]["as_of"]:
                     p_latest[key] = (p_end, r)
-                if _matches(r, spec):
+                if _matches(r, spec) and (start_d is None or r["as_of"] >= start_d):
                     fm = p_first_match.get(key)
                     if fm is None or r["as_of"] < fm:
                         p_first_match[key] = r["as_of"]
@@ -1052,10 +1050,18 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
                 k: (p_end, r) for k, (p_end, r) in p_latest.items()
                 if not _replaced_by(history, r, min(p_end, end_d) if end_d else p_end)
             }
-            periods: dict[dt.date, dt.date] = {}
+            driven: dict[dt.date, dt.date] = {}
             for (p_start, _rid), (p_end, rec) in p_latest.items():
                 if _matches(rec, spec):
+                    driven[p_start] = p_end
+            # Every period from the first to the last of those, but none still to come unless it has a snapshot itself.
+            periods: dict[dt.date, dt.date] = {}
+            day = min(driven, default=dt.date.max)
+            while driven and day <= max(driven):
+                p_start, p_end = _period_bounds(day, grain)
+                if (start_d is None or p_end >= start_d) and (p_start in driven or p_start <= dt.date.today()):
                     periods[p_start] = p_end
+                day = p_end + dt.timedelta(days=1)
             first_match: dict[str, dt.date] = {}
             for r in visible:
                 if _matches(r, spec):
@@ -1363,6 +1369,64 @@ async def test_an_old_open_figure_never_stands_in_for_a_newer_hidden_one(positio
     assert (await _positions(conn, [room], as_of="2026-12-31"))["rows"][0]["total"] == 120
     await conn.execute("delete from record_history where record_id = 'falcon' and as_of > '2026-06-30'")
     assert (await _positions(conn, [room], as_of="2026-12-31"))["rows"][0]["total"] == 150
+
+
+async def test_a_series_lists_the_periods_in_which_nothing_new_was_booked(positions):
+    """A quiet month still has figures: those as_of gives for its last day. Neighbouring rows are consecutive periods."""
+    import calendar
+    import datetime as dt
+
+    conn, room, wall = positions, 9101, 9102
+    steps = [("a", "2026-03-31", 100, room), ("a", "2026-06-30", 120, room), ("a", "2026-10-31", 150, room)]
+    steps += [("b", "2026-03-31", 200, room), ("c", "2026-03-31", 300, room), ("c", "2026-09-30", 50, wall)]
+    for rid, day, notional, label in steps:
+        await conn.execute(_HISTORY, (rid, day, rid, json.dumps({"issuer": rid, "notional": notional}), label))
+
+    async def series(grain, permitted=(room,), **extra):
+        res = await _positions(conn, list(permitted), series_by=grain, **extra)
+        return {r["period"]: r["total"] for r in res["rows"]}
+
+    months = {"2026-04-01": 600, "2026-05-01": 600, "2026-06-01": 620, "2026-07-01": 620, "2026-08-01": 620}
+    months |= {"2026-09-01": 320, "2026-10-01": 350}
+    # Nothing before the first snapshot and nothing after the last one the room can see.
+    assert await series("month") == {"2026-03-01": 600, **months}
+    assert await series("month", start_date="2026-01-01", end_date="2026-12-15") == {"2026-03-01": 600, **months}
+    assert await series("month", start_date="2026-04-10", end_date="2026-10-31") == months
+    assert await series("quarter") == {"2026-01-01": 600, "2026-04-01": 620, "2026-07-01": 320, "2026-10-01": 350}
+    for period, total in months.items():
+        first = dt.date.fromisoformat(period)
+        last = first.replace(day=calendar.monthrange(first.year, first.month)[1]).isoformat()
+        assert (await _positions(conn, [room], as_of=last))["rows"][0]["total"] == total
+
+    # The last snapshot is hidden: the series stops where it would without it, and says nothing of it.
+    await conn.execute(_HISTORY, ("d", "2026-11-30", "d", json.dumps({"notional": 1}), wall))
+    hidden = await _positions(conn, [room], series_by="month")
+    assert [r["period"] for r in hidden["rows"]] == ["2026-03-01", *months]
+    assert hidden["contributing_labels"] == [room]
+    assert "Periods after the latest new snapshot, or still to come without one, are not listed" in hidden["plain_query"]
+
+    # A record that no longer matches the filter leaves no row behind; the periods it did match all have one.
+    only_c = {"filters": [{"field": "issuer", "op": "eq", "value": "c"}]}
+    assert await series("month", **only_c) == {"2026-03-01": 300}
+    assert await series("month", (room, wall), **only_c) == {
+        "2026-03-01": 300, "2026-04-01": 300, "2026-05-01": 300, "2026-06-01": 300, "2026-07-01": 300, "2026-08-01": 300, "2026-09-01": 50,
+    }  # fmt: skip
+
+    cut = await _positions(conn, [room], series_by="month", limit=7)
+    assert len(cut["rows"]) == 7 and "Only the first 7 rows are shown; there are more" in cut["plain_query"]
+    assert "there are more" not in (await _positions(conn, [room], series_by="month", limit=8))["plain_query"]
+
+
+async def test_a_series_does_not_fill_in_periods_that_are_still_to_come(positions):
+    import datetime as dt
+
+    conn, room = positions, 9101
+    today = dt.date.today()
+    days = [today - dt.timedelta(days=3), today + dt.timedelta(days=5)]
+    for day in days:
+        await conn.execute(_HISTORY, ("a", day, "a", json.dumps({"notional": 10}), room))
+    rows = (await _positions(conn, [room], series_by="day"))["rows"]
+    assert [r["period"] for r in rows] == [str(days[0] + dt.timedelta(days=n)) for n in range(4)] + [str(days[1])]
 
 
 async def test_the_date_a_snapshot_was_replaced_is_kept_for_any_order_and_filled_in_for_old_rows(positions):
