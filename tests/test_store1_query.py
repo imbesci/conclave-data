@@ -1435,3 +1435,43 @@ async def test_the_simple_sum_says_how_many_figures_it_left_out(core, stack, sha
     groups = {g["group"]: g for g in items(res)["items"]}
     assert (groups["Text Co"]["total"], groups["Text Co"]["count"], groups["Text Co"]["missing"]) == (250, 2, 1)
     assert all("missing" not in g for name, g in groups.items() if name != "Text Co")
+
+
+async def test_columns_say_which_figures_are_fractions(core, stack, shared_room, new_task):
+    """A reader that shows or compares a figure must know that 0.95 is 95%, and that a ratio times 100 already is."""
+    task = new_task(shared_room, "ana")
+    res = await _call(
+        core,
+        stack,
+        task,
+        {
+            "kind": "exposure",
+            "as_of": "2026-12-31",
+            "compare_to": "2026-03-31",
+            "group_by": ["issuer"],
+            "measures": [
+                {"name": "exp", "op": "sum", "field": "exposure"},
+                {"name": "lim", "op": "sum", "field": "limit"},
+                {"name": "n", "op": "count"},
+            ],
+            "ratios": [
+                {"name": "util", "numerator": "exp", "denominator": "lim"},
+                {"name": "util_x100", "numerator": "exp", "denominator": "lim", "multiply_by": 100},
+                {"name": "util_bps", "numerator": "exp", "denominator": "lim", "multiply_by": 10000},
+                {"name": "avg_size", "numerator": "exp", "denominator": "n"},
+            ],
+            "share_of_total": ["exp"],
+        },
+    )
+    assert not res.is_error, _text(res)
+    ref = re.search(r"Ref:\s*(query:exposure:[0-9a-f]+)", _body(res)["summary"]).group(1)
+    cite = core.get(
+        f"{stack['session'].url}/v1/citations",
+        params={"server": "store1", "object_ref": ref, "task_id": task, "viewer": "ana"},
+    )
+    units: dict[str, set[str]] = {}
+    for col in cite.json()["evidence"]["columns"]:
+        units.setdefault(col.get("unit", ""), set()).add(col["key"])
+    names = ("exp", "lim", "n", "util", "util_x100", "util_bps", "avg_size")
+    assert units["fraction"] == {"util", "util_prior", "util_change", "exp_share", *(f"{n}_pct_change" for n in names)}
+    assert units["percent"] == {"util_x100", "util_x100_prior", "util_x100_change"}

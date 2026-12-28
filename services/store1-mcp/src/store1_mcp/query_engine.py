@@ -856,28 +856,30 @@ def _filter_words(f: FilterSpec) -> str:
     return f"{lbl} {verb} {f.value}"
 
 
+def _ratio_unit(spec: QuerySpec, r: RatioSpec) -> dict[str, str]:
+    """A ratio's unit, so a reader doesn't take 0.95 for 0.95%. Money by records is an average and has none to give."""
+    counts = {m.name for m in spec.measures if m.op.startswith("count")}
+    if (r.numerator in counts) != (r.denominator in counts):
+        return {}
+    return {1.0: {"unit": "fraction"}, 100.0: {"unit": "percent"}}.get(r.multiply_by, {})
+
+
 def output_columns(spec: QuerySpec) -> list[dict[str, str]]:
+    """Key and label of each column. ``unit`` is "fraction" where 0.95 means 95%, "percent" where 95 does."""
     cols: list[dict[str, str]] = []
     if spec.series_by:
         cols.append({"key": "period", "label": spec.series_by.capitalize()})
     for g in spec.group_by:
         cols.append({"key": g, "label": CATALOG[g].label})
-    for m in spec.measures:
-        lbl = m.name.replace("_", " ").capitalize()
-        cols.append({"key": m.name, "label": lbl})
+    for name, unit in [(m.name, {}) for m in spec.measures] + [(r.name, _ratio_unit(spec, r)) for r in spec.ratios]:
+        lbl = name.replace("_", " ").capitalize()
+        cols.append({"key": name, "label": lbl, **unit})
         if spec.compare_to:
-            cols.append({"key": f"{m.name}_prior", "label": f"{lbl} (prior)"})
-            cols.append({"key": f"{m.name}_change", "label": f"{lbl} change"})
-            cols.append({"key": f"{m.name}_pct_change", "label": f"{lbl} % change"})
-    for r in spec.ratios:
-        lbl = r.name.replace("_", " ").capitalize()
-        cols.append({"key": r.name, "label": lbl})
-        if spec.compare_to:
-            cols.append({"key": f"{r.name}_prior", "label": f"{lbl} (prior)"})
-            cols.append({"key": f"{r.name}_change", "label": f"{lbl} change"})
-            cols.append({"key": f"{r.name}_pct_change", "label": f"{lbl} % change"})
+            cols.append({"key": f"{name}_prior", "label": f"{lbl} (prior)", **unit})
+            cols.append({"key": f"{name}_change", "label": f"{lbl} change", **unit})
+            cols.append({"key": f"{name}_pct_change", "label": f"{lbl} % change", "unit": "fraction"})
     for s_m in spec.share_of_total:
-        cols.append({"key": f"{s_m}_share", "label": f"{s_m.replace('_', ' ').capitalize()} share"})
+        cols.append({"key": f"{s_m}_share", "label": f"{s_m.replace('_', ' ').capitalize()} share", "unit": "fraction"})
     cols.append({"key": "row_count", "label": "Records"})
     return cols
 
