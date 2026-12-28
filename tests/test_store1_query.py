@@ -1502,7 +1502,7 @@ async def test_the_simple_sum_says_how_many_figures_it_left_out(core, stack, sha
 
 
 async def test_columns_say_which_figures_are_fractions(core, stack, shared_room, new_task):
-    """A reader that shows or compares a figure must know that 0.95 is 95%, and that a ratio times 100 already is."""
+    """A share or % change of 0.95 is 95%. A ratio may be a share, a price or a multiple, so it only says it is a ratio."""
     task = new_task(shared_room, "ana")
     res = await _call(
         core,
@@ -1537,5 +1537,6 @@ async def test_columns_say_which_figures_are_fractions(core, stack, shared_room,
     for col in cite.json()["evidence"]["columns"]:
         units.setdefault(col.get("unit", ""), set()).add(col["key"])
     names = ("exp", "lim", "n", "util", "util_x100", "util_bps", "avg_size")
-    assert units["fraction"] == {"util", "util_prior", "util_change", "exp_share", *(f"{n}_pct_change" for n in names)}
+    assert units["fraction"] == {"exp_share", *(f"{n}_pct_change" for n in names)}
+    assert units["ratio"] == {f"{r}{x}" for r in ("util", "avg_size") for x in ("", "_prior", "_change")}
     assert units["percent"] == {"util_x100", "util_x100_prior", "util_x100_change"}

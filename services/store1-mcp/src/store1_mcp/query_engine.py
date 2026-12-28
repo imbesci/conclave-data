@@ -872,22 +872,18 @@ def _filter_words(f: FilterSpec) -> str:
     return f"{lbl} {verb} {f.value}"
 
 
-def _ratio_unit(spec: QuerySpec, r: RatioSpec) -> dict[str, str]:
-    """A ratio's unit, so a reader doesn't take 0.95 for 0.95%. Money by records is an average and has none to give."""
-    counts = {m.name for m in spec.measures if m.op.startswith("count")}
-    if (r.numerator in counts) != (r.denominator in counts):
-        return {}
-    return {1.0: {"unit": "fraction"}, 100.0: {"unit": "percent"}}.get(r.multiply_by, {})
-
-
 def output_columns(spec: QuerySpec) -> list[dict[str, str]]:
-    """Key and label of each column. ``unit`` is "fraction" where 0.95 means 95%, "percent" where 95 does."""
+    """Key and label of each column, and ``unit`` where the number alone could be misread.
+
+    "fraction": 0.95 is 95%. "percent": 95 is. "ratio": one total over another, which may be a share, a price or a multiple.
+    """
+    ratio_units = {1.0: {"unit": "ratio"}, 100.0: {"unit": "percent"}}
     cols: list[dict[str, str]] = []
     if spec.series_by:
         cols.append({"key": "period", "label": spec.series_by.capitalize()})
     for g in spec.group_by:
         cols.append({"key": g, "label": CATALOG[g].label})
-    for name, unit in [(m.name, {}) for m in spec.measures] + [(r.name, _ratio_unit(spec, r)) for r in spec.ratios]:
+    for name, unit in [(m.name, {}) for m in spec.measures] + [(r.name, ratio_units.get(r.multiply_by, {})) for r in spec.ratios]:
         lbl = name.replace("_", " ").capitalize()
         cols.append({"key": name, "label": lbl, **unit})
         if spec.compare_to:
