@@ -12,7 +12,7 @@ import os
 import secrets
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 
 app = FastAPI(title="crm-mock")
 _NOTES_CACHE: tuple[str, int, int, list[dict]] | None = None
@@ -67,9 +67,21 @@ def list_changes() -> dict:
                 "digest": digest,
                 "acl": list(n.get("acl") or []),
                 "groups": list(n.get("groups") or []),
+                "excluded_groups": list(n.get("excluded_groups") or []),
             }
         )
     return {"notes": items}
+
+
+def _parse_participants(participants: list[str] | None, encoding: str = "auto") -> list[str]:
+    if not participants:
+        return []
+    raw: list[str] = []
+    if encoding == "repeated" or len(participants) > 1:
+        raw = [u.strip() for u in participants if u and u.strip()]
+    else:
+        raw = [u.strip() for u in participants[0].split(",") if u.strip()]
+    return sorted(set(raw))
 
 
 @app.get("/api/notes", dependencies=[Depends(_service)])
@@ -78,7 +90,8 @@ def search(
     limit: int = 20,
     offset: int = 0,
     scope: str = "user",
-    participants: str | None = None,
+    participants: list[str] | None = Query(default=None),
+    participants_encoding: str = "auto",
     x_on_behalf_of: str | None = Header(default=None),
 ) -> dict:
     words = [w for w in q.lower().split() if w]
@@ -93,7 +106,7 @@ def search(
         page = hits[off : off + lim]
         return {"notes": page, "total": len(hits), "has_more": (off + lim) < len(hits)}
     if scope == "shared" or participants is not None:
-        users = sorted({u.strip() for u in (participants or "").split(",") if u.strip()})
+        users = _parse_participants(participants, participants_encoding)
         if not users:
             raise HTTPException(400, "participants query parameter required for shared scope")
         hits = [
@@ -121,12 +134,13 @@ def search(
 def get(
     note_id: str,
     scope: str = "user",
-    participants: str | None = None,
+    participants: list[str] | None = Query(default=None),
+    participants_encoding: str = "auto",
     x_on_behalf_of: str | None = Header(default=None),
 ) -> dict:
     users: list[str] | None = None
     if scope == "shared" or participants is not None:
-        users = sorted({u.strip() for u in (participants or "").split(",") if u.strip()})
+        users = _parse_participants(participants, participants_encoding)
         if not users:
             raise HTTPException(400, "participants query parameter required for shared scope")
     for n in _notes():

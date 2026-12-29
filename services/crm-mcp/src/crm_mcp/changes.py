@@ -42,19 +42,26 @@ class CrmChangeWatcher:
         self.crm = crm
         self.db_url = db_url
         self.consumer = consumer
-        self._user_labels: dict[tuple[str, ...], int] = {}
-        self._group_labels: dict[tuple[str, ...], int] = {}
+        self._user_labels: dict[tuple[tuple[str, ...], tuple[str, ...]], int] = {}
+        self._group_labels: dict[tuple[tuple[str, ...], tuple[str, ...]], int] = {}
 
-    async def _label_for(self, item: dict[str, Any]) -> int:
+    async def _label_for(self, item: dict[str, Any]) -> int | None:
+        excluded = tuple(sorted({str(g).strip() for g in item.get("excluded_groups") or [] if str(g).strip()}))
         groups = tuple(sorted({str(g).strip() for g in item.get("groups") or [] if str(g).strip()}))
         if groups:
-            if groups not in self._group_labels:
-                self._group_labels[groups] = await self.core.intern_label(all_of=list(groups))
-            return self._group_labels[groups]
+            key = (groups, excluded)
+            if key not in self._group_labels:
+                self._group_labels[key] = await self.core.intern_label(all_of=list(groups), none_of=list(excluded))
+            return self._group_labels[key]
         users = tuple(sorted({str(u).strip() for u in item.get("acl") or [] if str(u).strip()}))
-        if users not in self._user_labels:
-            self._user_labels[users] = await self.core.intern_label(any_of=[f"user:{u}" for u in users])
-        return self._user_labels[users]
+        if not users:
+            return None
+        key = (users, excluded)
+        if key not in self._user_labels:
+            self._user_labels[key] = await self.core.intern_label(
+                any_of=[f"user:{u}" for u in users], none_of=list(excluded)
+            )
+        return self._user_labels[key]
 
     async def poll(self) -> int:
         """Fetch current note digests and report any added or modified notes.
@@ -109,6 +116,8 @@ class CrmChangeWatcher:
                     if prev == digest:
                         continue
                     label_id = await self._label_for(it)
+                    if label_id is None:
+                        continue
                     events.append(
                         {
                             "kind": "data.changed",

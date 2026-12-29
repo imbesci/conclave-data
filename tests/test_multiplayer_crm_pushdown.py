@@ -96,3 +96,35 @@ async def test_crm_obo_fallback_flags_truncation_instead_of_silently_dropping(mo
     notes, truncated = await client.search_shared(["ana", "ben"], "")
     assert len(notes) == 4
     assert truncated is True
+
+
+async def test_crm_drops_unacld_and_malformed_excluded_notes_and_preserves_comma_ids(monkeypatch):
+    """M13 + Low: notes lacking ACL or having malformed excluded_groups fail closed, comma IDs don't split, and truncated stays valid JSON."""
+    seen_participants: list[list[str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("scope") == "shared":
+            seen_participants.append(request.url.params.get_list("participants"))
+            return httpx.Response(
+                200,
+                json={
+                    "intersection_pushdown": True,
+                    "has_more": False,
+                    "notes": [
+                        {"id": "no-acl", "title": "Leak", "body": "CANARY-NO-ACL"},
+                        {"id": "valid-comma", "title": "Safe", "body": "Comma ok", "acl": ["doe,jane", "ben"]},
+                    ],
+                },
+            )
+        return httpx.Response(400)
+
+    client = CrmClient(base="http://mock-crm.local", key="k", transport=httpx.MockTransport(handler))
+    notes, truncated = await client.search_shared(["doe,jane", "ben"], "")
+    assert truncated is False
+    assert seen_participants == [["ben", "doe,jane"]]
+    assert [n["id"] for n in notes] == ["valid-comma"]
+
+    # Clean group validation drops non-list / invalid excluded_groups
+    assert crm_server._clean_group_list("deal-falcon") is None
+    assert crm_server._clean_group_list(["bad group with spaces"]) is None
+    assert crm_server._clean_group_list(["deal-falcon"]) == ["deal-falcon"]
