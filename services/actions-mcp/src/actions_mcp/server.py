@@ -55,7 +55,7 @@ def scan_outbound_dlp(text: str, deny_regex: str = "") -> str | None:
     extra = (deny_regex or "").strip() or os.environ.get("CONCLAVE_EXPORT_DENY_REGEX", "").strip()
     if extra:
         try:
-            if re.search(extra, text):
+            if re.search(extra, text, re.IGNORECASE):  # as every other place this pattern is checked
                 return "outbound content blocked by platform DLP policy"
         except re.error:
             return "outbound content blocked: invalid platform export_deny_regex"
