@@ -381,8 +381,14 @@ def open_rows(url: str | None = None) -> list[str]:
 
 
 def relay_once(url: str | None = None) -> int:
-    """One step for every open row, without Temporal. Returns how many emails were sent."""
-    return sum(attend(oid, url).status == "sent" for oid in open_rows(url))
+    """Do what is due for every open row, without Temporal. Returns how many emails were sent."""
+    sent = 0
+    for oid in open_rows(url):
+        step = attend(oid, url)
+        if step.again_in == 0:  # it did not go out: core is told at once
+            attend(oid, url)
+        sent += step.status == "sent"
+    return sent
 
 
 @activity.defn(name="attend_email")
@@ -404,7 +410,8 @@ class Starter:
 
     async def round(self) -> None:
         rows = await asyncio.to_thread(open_rows)
-        self.started = {oid: at for oid, at in self.started.items() if oid in set(rows)}
+        still_open = set(rows)
+        self.started = {oid: at for oid, at in self.started.items() if oid in still_open}
         now = time.monotonic()
         for oid in rows:
             if now - self.started.get(oid, float("-inf")) < RECHECK_SECONDS:
@@ -463,7 +470,7 @@ async def serve(interval: float) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Send queued Conclave actions")
-    parser.add_argument("--once", action="store_true", help="take one step for every open row, without Temporal")
+    parser.add_argument("--once", action="store_true", help="do what is due now and stop, without Temporal")
     parser.add_argument("--interval", type=float, default=2.0, help="seconds between looks for new rows")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")

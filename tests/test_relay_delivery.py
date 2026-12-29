@@ -137,9 +137,6 @@ def test_the_row_is_claimed_before_the_mail_service_is_called(outbox, monkeypatc
 def test_a_refused_email_fails_at_once_and_core_is_told_until_it_listens(outbox, monkeypatch):
     oid = outbox()
     _sender(monkeypatch, relay.NotAccepted("MessageRejected: ben@corp.test"))
-    relay.relay_once(outbox.url)
-    assert outbox.row(oid)["status"] == "failed"
-
     calls, answers = [], iter([404, 200])
 
     def post(url, **kw):
@@ -148,7 +145,8 @@ def test_a_refused_email_fails_at_once_and_core_is_told_until_it_listens(outbox,
 
     monkeypatch.setenv("CONCLAVE_SESSION_URL", "http://core.test")
     monkeypatch.setattr(relay.httpx, "post", post)
-    assert relay.attend(oid, outbox.url).again_in == 60  # a core that doesn't know this call yet
+    relay.relay_once(outbox.url)  # fails, and core is told at once
+    assert outbox.row(oid)["status"] == "failed" and len(calls) == 1  # a core that doesn't know this call yet
     assert outbox.row(oid)["report_next_at"] and outbox.row(oid)["reported_at"] is None
     assert relay.attend(oid, outbox.url).again_in > 50 and len(calls) == 1  # waits before asking again
     outbox.set(oid, "report_next_at = null")

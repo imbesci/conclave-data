@@ -70,11 +70,17 @@ async def test_each_email_is_seen_through_and_none_holds_up_another(outbox, monk
     monkeypatch.setattr(relay, "_send_local", send)
     async with _relay() as starter:
         await starter.round()
-        await starter.round()  # nothing is started twice
+        monkeypatch.setattr(relay, "RECHECK_SECONDS", 0.0)
+        last = outbox()
+        await starter.round()  # running workflows are left alone, and don't keep the row behind them from starting
+        await _until(lambda: outbox.row(last)["status"] == "sent")
         await _until(lambda: outbox.row(late)["status"] == outbox.row(fine)["status"] == "sent" and outbox.row(refused)["reported_at"])
         assert outbox.row(stuck)["status"] == "queued" and handed.count(stuck) >= 2
         assert (handed.count(late), handed.count(refused), handed.count(fine)) == (3, 1, 1)
         assert told == [{"status": "failed", "outbox_id": refused, "reason": relay.NOTE_REFUSED}]
+
+        for oid in (stuck, late, fine):
+            assert len([w async for w in starter.client.list_workflows(f"WorkflowId = 'conclave-email-{oid}'")]) == 1
 
         workflow = starter.client.get_workflow_handle(f"conclave-email-{late}")
         assert await workflow.result() == "sent"
