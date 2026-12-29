@@ -8,8 +8,11 @@ import os
 import threading
 from typing import Any
 
+import httpx
 from conclave_mcp_kit import CoreClient, start_poll_loop
 from conclave_mcp_kit.stores import connect
+
+from .server import _clean_group_list, _clean_user_acl
 
 log = logging.getLogger("conclave.crm.changes")
 DEFAULT_POLL_SECONDS = 30.0
@@ -46,22 +49,40 @@ class CrmChangeWatcher:
         self._group_labels: dict[tuple[tuple[str, ...], tuple[str, ...]], int] = {}
 
     async def _label_for(self, item: dict[str, Any]) -> int | None:
-        excluded = tuple(sorted({str(g).strip() for g in item.get("excluded_groups") or [] if str(g).strip()}))
-        groups = tuple(sorted({str(g).strip() for g in item.get("groups") or [] if str(g).strip()}))
-        if groups:
-            key = (groups, excluded)
-            if key not in self._group_labels:
-                self._group_labels[key] = await self.core.intern_label(all_of=list(groups), none_of=list(excluded))
-            return self._group_labels[key]
-        users = tuple(sorted({str(u).strip() for u in item.get("acl") or [] if str(u).strip()}))
-        if not users:
+        nid = str(item.get("id") or "")
+        excluded_list = _clean_group_list(item.get("excluded_groups"))
+        groups_list = _clean_group_list(item.get("groups"))
+        users_list = _clean_user_acl(item.get("acl"))
+        if excluded_list is None or groups_list is None or users_list is None:
+            log.warning("skipping CRM change for note %s: malformed groups/excluded_groups/acl", nid)
             return None
-        key = (users, excluded)
-        if key not in self._user_labels:
-            self._user_labels[key] = await self.core.intern_label(
-                any_of=[f"user:{u}" for u in users], none_of=list(excluded)
-            )
-        return self._user_labels[key]
+        excluded = tuple(excluded_list)
+        groups = tuple(groups_list)
+        try:
+            if groups:
+                key = (groups, excluded)
+                if key not in self._group_labels:
+                    self._group_labels[key] = await self.core.intern_label(all_of=list(groups), none_of=list(excluded))
+                return self._group_labels[key]
+            users = tuple(users_list)
+            if not users:
+                return None
+            key = (users, excluded)
+            if key not in self._user_labels:
+                self._user_labels[key] = await self.core.intern_label(
+                    any_of=[f"user:{u}" for u in users], none_of=list(excluded)
+                )
+            return self._user_labels[key]
+        except httpx.HTTPStatusError as exc:
+            # P2-N13: A single note with unknown/rejected groups must not abort the poll or stall crm_change_cursor.
+            if exc.response is not None and exc.response.status_code in (400, 422):
+                log.warning(
+                    "skipping CRM change for note %s: policy-svc rejected label (%s)",
+                    nid,
+                    exc.response.status_code,
+                )
+                return None
+            raise
 
     async def poll(self) -> int:
         """Fetch current note digests and report any added or modified notes.

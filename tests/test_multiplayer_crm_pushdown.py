@@ -128,3 +128,24 @@ async def test_crm_drops_unacld_and_malformed_excluded_notes_and_preserves_comma
     assert crm_server._clean_group_list("deal-falcon") is None
     assert crm_server._clean_group_list(["bad group with spaces"]) is None
     assert crm_server._clean_group_list(["deal-falcon"]) == ["deal-falcon"]
+
+
+async def test_crm_change_watcher_skips_bad_notes_without_stalling_cursor():
+    """Covers P2-N13: malformed excluded_groups or 400 from policy-svc skips only the bad note."""
+    from crm_mcp.changes import CrmChangeWatcher
+
+    class _FakeCore:
+        async def intern_label(self, *, all_of=None, any_of=None, none_of=None):
+            if none_of and "unknown_grp" in none_of:
+                req = httpx.Request("POST", "http://policy/v1/labels:intern")
+                resp = httpx.Response(400, request=req, json={"detail": "unknown group"})
+                raise httpx.HTTPStatusError("400", request=req, response=resp)
+            return 42
+
+    w = CrmChangeWatcher(core=_FakeCore(), crm=None)  # type: ignore[arg-type]
+    # String instead of list -> skipped cleanly (None), no crash!
+    assert await w._label_for({"id": "bad_str", "acl": ["ana"], "excluded_groups": "deal-falcon"}) is None
+    # Policy-svc 400 on unknown excluded_groups -> skipped cleanly (None), no crash!
+    assert await w._label_for({"id": "bad_unk", "acl": ["ana"], "excluded_groups": ["unknown_grp"]}) is None
+    # Valid note still resolves to label 42!
+    assert await w._label_for({"id": "good_note", "acl": ["ana", "ben"], "excluded_groups": ["deal-falcon"]}) == 42
