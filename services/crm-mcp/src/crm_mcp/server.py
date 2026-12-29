@@ -83,10 +83,17 @@ class CrmClient:
         self.transport = transport
 
     def _client(self) -> httpx.AsyncClient:
+        from urllib.parse import urlsplit
+
+        from conclave_telemetry import inject_trace_headers
+
+        host = (urlsplit(self.base).hostname or "").lower()
+        internal = host in ("localhost", "127.0.0.1", "::1") or host.endswith((".internal", ".local", ".svc", ".cluster.local")) or "." not in host
+        base_headers = {"Authorization": f"Bearer {self.key}"}
         return httpx.AsyncClient(
             timeout=10,
             transport=self.transport,
-            headers={"Authorization": f"Bearer {self.key}"},
+            headers=inject_trace_headers(base_headers) if internal else base_headers,
         )
 
     async def _search_paginated(

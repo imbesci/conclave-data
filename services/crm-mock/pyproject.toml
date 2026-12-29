@@ -3,7 +3,7 @@ name = "crm-mock"
 version = "0.1.0"
 description = "Stand-in for store 3: an outside CRM with per-user ACLs that answers on behalf of a user"
 requires-python = ">=3.12"
-dependencies = ["fastapi>=0.115", "uvicorn[standard]>=0.32"]
+dependencies = ["conclave-telemetry", "fastapi>=0.115", "uvicorn[standard]>=0.32"]
 
 [project.scripts]
 crm-mock = "crm_mock.app:main"

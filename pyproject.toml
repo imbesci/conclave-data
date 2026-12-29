@@ -13,6 +13,7 @@ members = ["packages/*", "services/*"]
 
 [tool.uv.sources]
 conclave-mcp-kit = { path = "../conclave-core/packages/conclave-mcp-kit", editable = true }
+conclave-telemetry = { path = "../conclave-core/packages/conclave-telemetry", editable = true }
 store1-mcp = { workspace = true }
 docs-mcp = { workspace = true }
 crm-mcp = { workspace = true }

@@ -12,9 +12,16 @@ import os
 import secrets
 from pathlib import Path
 
+from conclave_telemetry import instrument_asgi_app, setup_telemetry
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 
-app = FastAPI(title="crm-mock")
+_CRM_MOCK_SERVICE = os.environ.get("OTEL_SERVICE_NAME") or "conclave-crm-mock"
+setup_telemetry(_CRM_MOCK_SERVICE, instrument_psycopg=False, instrument_botocore=False)
+app = FastAPI(
+    title="crm-mock",
+    telemetry={"tracing": False, "operation_spans": False, "logs": False, "metrics": False},
+)
+instrument_asgi_app(app, service_name=_CRM_MOCK_SERVICE)
 _NOTES_CACHE: tuple[str, int, int, list[dict]] | None = None
 
 
@@ -164,4 +171,9 @@ def get(
 def main() -> None:
     import uvicorn
 
-    uvicorn.run(app, host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", "8290")))
+    uvicorn.run(
+        app,
+        host=os.environ.get("HOST", "127.0.0.1"),
+        port=int(os.environ.get("PORT", "8290")),
+        log_config=None,
+    )

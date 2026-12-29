@@ -130,17 +130,22 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
         if apr["status"] != "approved":
             return _result(call, json.dumps({"status": "declined", "approval_id": apr["approval_id"]}),
                            status="declined", approval_id=apr["approval_id"], is_error=True)
+        from conclave_telemetry import current_trace_headers, current_trace_id
+
+        trace_hdrs = current_trace_headers()
         async with await connect(outbox_url(), application_name=call.claims.task_id) as conn:
             row = await (
                 await conn.execute(
                     """
-                    insert into outbox (outbox_id, approval_id, task_id, space_id, epoch, requested_by, kind, payload, label_ids)
-                    values (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    insert into outbox (outbox_id, approval_id, task_id, space_id, epoch, requested_by, kind, payload, label_ids,
+                                        trace_id, traceparent)
+                    values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     on conflict (approval_id) do update set approval_id = excluded.approval_id
                     returning outbox_id, status, note, (xmax = 0) as inserted
                     """,
                     (f"out_{uuid.uuid4().hex[:16]}", apr["approval_id"], call.claims.task_id, call.claims.space,
-                     call.claims.epoch, call.claims.requested_by, kind, json.dumps(args), label_ids),
+                     call.claims.epoch, call.claims.requested_by, kind, json.dumps(args), label_ids,
+                     current_trace_id(), trace_hdrs.get("traceparent")),
                 )
             ).fetchone()
             await conn.commit()
