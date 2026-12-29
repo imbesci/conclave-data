@@ -36,7 +36,9 @@ what everyone in the space may see.
    recipient), then asks the requester for approval keyed by a digest of the exact arguments. The first
    call returns `approval_required`; the same call after approval is queued in the outbox once. A refusal
    never says which data blocked it.
-8. The relay sends each queued email once. While the mail service is down it keeps trying for 24 hours
+8. The relay sends each queued email once. Each has its own Temporal workflow (`conclave-email-<outbox id>`), so one
+   that is stuck holds up no other; the outbox row stays the record, and Temporal gets the row's id, never the email.
+   A stopped or lost workflow is started again within a minute. While the mail service is down it keeps trying for 24 hours
    (`relay.retryHours`, `CONCLAVE_RELAY_RETRY_HOURS`). If sending is interrupted halfway, the row becomes
    `unconfirmed` and is not sent again, because it may have gone out. Whatever ends as `failed`, `blocked` or
    `unconfirmed` is reported to core (`POST /v1/approvals/{id}/delivery`), which tells people.
@@ -65,6 +67,9 @@ uv sync --all-packages
 uv run pytest
 ```
 
+The outgoing email test also needs the `temporal` command and is skipped without it. `tests/histories` holds a recorded
+workflow that newer code must still be able to continue; `tests/test_outbox_workflow.py` says how to add one.
+
 The integration tests boot session, policy and broker from conclave-core and all four MCP servers on local
 ports, seed the demo firm, and check the worked example: Ana (research, credit, deal-falcon) and Ben
 (research, credit, wealth-clients) in one room see only research and credit data; canaries from Falcon,
@@ -85,7 +90,7 @@ PORT=8201 uv run store1-mcp &     # each server serves MCP at /mcp
 PORT=8202 uv run docs-mcp &
 PORT=8203 uv run crm-mcp &
 PORT=8204 uv run actions-mcp &
-uv run actions-relay
+uv run actions-relay              # needs Temporal at TEMPORAL_ADDRESS; --once takes one step per email without it
 ```
 
 ## Deploy
@@ -94,4 +99,4 @@ The image is built from the folder holding both repos (`docker build -f conclave
 the shared contracts come from conclave-core. The Helm chart runs a pre-upgrade migration Job as the store
 admin, then the servers as `conclave_mcp_reader` and `conclave_actions_writer` signing in with RDS IAM tokens. The
 pod's role grants `rds-db:connect` for those users only, S3 access to the artifact bucket, Bedrock for
-embeddings and SES for the relay. CI needs a `CONCLAVE_REPOS_TOKEN` secret only if conclave-core is private.
+embeddings and SES for the relay. The relay needs Temporal (`temporal.address`). CI needs a `CONCLAVE_REPOS_TOKEN` secret only if conclave-core is private.

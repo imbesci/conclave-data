@@ -1,0 +1,130 @@
+"""One workflow per outgoing email, on a real Temporal dev server. Needs the `temporal` command, like conclave-agents' tests.
+
+``CONCLAVE_RECORD_HISTORIES=1 uv run pytest tests/test_outbox_workflow.py`` writes ``tests/histories/``. Keep the old
+recordings when the workflow changes: emails that wait at that moment go on with the new code.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import pytest
+from actions_mcp import relay
+from actions_mcp.outbox_workflow import AttendEmail
+from temporalio.client import WorkflowHistory
+from temporalio.testing import WorkflowEnvironment
+from temporalio.worker import Replayer
+
+from tests.test_relay_delivery import _sender, outbox  # noqa: F401 - a fixture
+
+HISTORIES = Path(__file__).parent / "histories"
+needs_temporal = pytest.mark.skipif(not shutil.which("temporal"), reason="the temporal command is not installed")
+
+
+@asynccontextmanager
+async def _relay():
+    """The relay as it runs, on a server of its own."""
+    async with await WorkflowEnvironment.start_local(
+        dev_server_existing_path=shutil.which("temporal"), identity="recorder"
+    ) as env:
+        queue = f"emails-{uuid.uuid4().hex[:8]}"
+        starter = relay.Starter(env.client, queue)
+        with ThreadPoolExecutor(relay.SENDERS) as threads:
+            async with relay.email_worker(env.client, threads, queue):
+                yield starter
+
+
+async def _until(check, seconds: float = 20):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if check():
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("it did not happen in time")
+
+
+@needs_temporal
+async def test_each_email_is_seen_through_and_none_holds_up_another(outbox, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(relay, "_pause", lambda attempts: 0.3)
+    told = []
+    monkeypatch.setenv("CONCLAVE_SESSION_URL", "http://core.test")
+    monkeypatch.setattr(relay.httpx, "post", lambda url, **kw: told.append(kw["json"]) or relay.httpx.Response(200, request=relay.httpx.Request("POST", url)))
+    stuck, late, refused, fine = outbox(), outbox(), outbox(), outbox()
+    handed = []
+
+    def send(row):
+        handed.append(row["outbox_id"])
+        if row["outbox_id"] == refused:
+            raise relay.NotAccepted("MessageRejected: ben@corp.test")
+        if row["outbox_id"] == stuck or (row["outbox_id"] == late and handed.count(late) < 3):
+            raise OSError("ben@corp.test: mail is down")
+
+    monkeypatch.setattr(relay, "_send_local", send)
+    async with _relay() as starter:
+        await starter.round()
+        await starter.round()  # nothing is started twice
+        await _until(lambda: outbox.row(late)["status"] == outbox.row(fine)["status"] == "sent" and outbox.row(refused)["reported_at"])
+        assert outbox.row(stuck)["status"] == "queued" and handed.count(stuck) >= 2
+        assert (handed.count(late), handed.count(refused), handed.count(fine)) == (3, 1, 1)
+        assert told == [{"status": "failed", "outbox_id": refused, "reason": relay.NOTE_REFUSED}]
+
+        workflow = starter.client.get_workflow_handle(f"conclave-email-{late}")
+        assert await workflow.result() == "sent"
+        history = json.loads((await workflow.fetch_history()).to_json())
+        assert "corp.test" not in json.dumps(history)
+        if os.environ.get("CONCLAVE_RECORD_HISTORIES"):
+            HISTORIES.mkdir(exist_ok=True)
+            text = json.dumps(history, indent=1).replace(late, "out_recorded")
+            (HISTORIES / "attend-email-v1.json").write_text(text + "\n")
+
+
+@needs_temporal
+async def test_an_error_keeps_its_words_out_of_temporal_and_a_lost_workflow_is_started_again(outbox, monkeypatch):  # noqa: F811
+    oid = outbox()
+    handed = _sender(monkeypatch)
+    real, failures = relay.attend, iter([True])
+
+    def flaky(outbox_id, url=None):
+        if next(failures, False):
+            raise RuntimeError("could not store: To ben@corp.test")
+        return real(outbox_id, url)
+
+    monkeypatch.setattr(relay, "attend", flaky)
+    monkeypatch.setattr(relay, "_is_frozen_for_tool", lambda cfg, tool: True)  # sending is switched off
+    async with _relay() as starter:
+        await starter.round()
+        workflow = starter.client.get_workflow_handle(f"conclave-email-{oid}")
+
+        async def looked() -> bool:
+            return any(e.HasField("timer_started_event_attributes") for e in (await workflow.fetch_history()).events)
+
+        for _ in range(200):
+            if await looked():
+                break
+            await asyncio.sleep(0.05)
+        assert await looked() and not handed
+        assert "corp.test" not in (await workflow.fetch_history()).to_json()
+
+        await workflow.terminate()
+        monkeypatch.setattr(relay, "_is_frozen_for_tool", lambda cfg, tool: False)
+        monkeypatch.setattr(relay, "RECHECK_SECONDS", 0.0)
+        await starter.round()
+        await _until(lambda: outbox.row(oid)["status"] == "sent")
+        assert handed == [oid]
+
+
+async def test_emails_that_wait_while_we_update_go_on_with_the_new_code():
+    recordings = sorted(HISTORIES.glob("*.json"))
+    assert recordings
+    for path in recordings:
+        await Replayer(workflows=[AttendEmail]).replay_workflow(
+            WorkflowHistory.from_json("conclave-email-out_recorded", path.read_text())
+        )

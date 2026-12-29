@@ -47,6 +47,11 @@ relay:
   # How long an approved email is tried again while the mail service is down. After that people are told it was not sent.
   retryHours: 24
 
+# The relay keeps one workflow per outgoing email. Only row ids go there, never the email.
+temporal:
+  address: temporal-frontend.temporal.svc.cluster.local:7233
+  namespace: default
+
 otel:
   endpoint: http://otel-collector.observability:4318
 

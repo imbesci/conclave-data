@@ -3,7 +3,7 @@ name = "actions-mcp"
 version = "0.1.0"
 description = "Conclave: approved, flow-checked actions that leave Conclave"
 requires-python = ">=3.12"
-dependencies = ["conclave-mcp-kit"]
+dependencies = ["conclave-mcp-kit", "temporalio>=1.10"]
 
 [project.scripts]
 actions-mcp = "actions_mcp.server:main"

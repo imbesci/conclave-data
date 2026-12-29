@@ -148,11 +148,12 @@ def test_a_refused_email_fails_at_once_and_core_is_told_until_it_listens(outbox,
 
     monkeypatch.setenv("CONCLAVE_SESSION_URL", "http://core.test")
     monkeypatch.setattr(relay.httpx, "post", post)
-    assert relay.report_undelivered(outbox.url) == 0  # a core that doesn't know this call yet
+    assert relay.attend(oid, outbox.url).again_in == 60  # a core that doesn't know this call yet
     assert outbox.row(oid)["report_next_at"] and outbox.row(oid)["reported_at"] is None
-    assert relay.report_undelivered(outbox.url) == 0 and len(calls) == 1  # waits before asking again
+    assert relay.attend(oid, outbox.url).again_in > 50 and len(calls) == 1  # waits before asking again
     outbox.set(oid, "report_next_at = null")
-    assert relay.report_undelivered(outbox.url) == 1 and relay.report_undelivered(outbox.url) == 0
+    assert relay.attend(oid, outbox.url) == ("failed", None) == relay.attend(oid, outbox.url)
+    assert oid not in relay.open_rows(outbox.url)
     said = {"status": "failed", "outbox_id": oid, "reason": relay.NOTE_REFUSED}  # not the mail service's own words
     assert calls == [(f"http://core.test/v1/approvals/apr_{oid}/delivery", said)] * 2
 

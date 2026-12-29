@@ -24,6 +24,8 @@ jobs:
       - uses: actions/checkout@v4
         with: { repository: imbesci/conclave-core, path: conclave-core, token: "${{ secrets.CONCLAVE_REPOS_TOKEN || github.token }}" }
       - uses: astral-sh/setup-uv@v5
+      - name: Temporal CLI, for the outgoing email test
+        run: curl -sSf https://temporal.download/cli.sh | sh && echo "$HOME/.temporalio/bin" >> $GITHUB_PATH
       - working-directory: conclave-data
         run: |
           uv sync --locked --all-packages

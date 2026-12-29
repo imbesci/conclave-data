@@ -42,7 +42,8 @@ spec:
   ports: [{ name: http, port: 80, targetPort: http }]
 {{- end }}
 ---
-# Sends approved actions from the outbox. More than one replica is safe: a row is claimed before it is sent.
+# Sends approved actions from the outbox, with one Temporal workflow per email. More than one replica is safe: a row is
+# claimed before it is sent.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -56,6 +57,7 @@ spec:
     metadata:
       labels: { app.kubernetes.io/name: conclave-actions-relay, app.kubernetes.io/part-of: conclave }
     spec:
+      terminationGracePeriodSeconds: 45   # a send under way may finish
       {{- include "conclave-data.pod" . | nindent 6 }}
       containers:
         - name: relay
@@ -67,8 +69,10 @@ spec:
             - { name: CONCLAVE_EMAIL_DOMAIN, value: {{ .Values.relay.emailDomain | quote }} }
             - { name: CONCLAVE_EMAIL_FROM, value: {{ .Values.relay.emailFrom | quote }} }
             - { name: CONCLAVE_RELAY_RETRY_HOURS, value: {{ .Values.relay.retryHours | quote }} }
+            - { name: TEMPORAL_ADDRESS, value: {{ .Values.temporal.address | quote }} }
+            - { name: TEMPORAL_NAMESPACE, value: {{ .Values.temporal.namespace | quote }} }
             - { name: OTEL_SERVICE_NAME, value: conclave-actions-relay }
-          resources: { requests: { cpu: 50m, memory: 128Mi }, limits: { memory: 256Mi } }
+          resources: { requests: { cpu: 50m, memory: 192Mi }, limits: { memory: 384Mi } }
 {{- if .Values.crmMock.enabled }}
 ---
 apiVersion: apps/v1
