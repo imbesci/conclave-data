@@ -78,6 +78,7 @@ def search(
     limit: int = 20,
     offset: int = 0,
     scope: str = "user",
+    participants: str | None = None,
     x_on_behalf_of: str | None = Header(default=None),
 ) -> dict:
     words = [w for w in q.lower().split() if w]
@@ -91,6 +92,21 @@ def search(
         ]
         page = hits[off : off + lim]
         return {"notes": page, "total": len(hits), "has_more": (off + lim) < len(hits)}
+    if scope == "shared" or participants is not None:
+        users = sorted({u.strip() for u in (participants or "").split(",") if u.strip()})
+        if not users:
+            raise HTTPException(400, "participants query parameter required for shared scope")
+        hits = [
+            n for n in _notes()
+            if all(_visible(n, u) for u in users) and _matches_query(n, words)
+        ]
+        page = hits[off : off + lim]
+        return {
+            "notes": page,
+            "total": len(hits),
+            "has_more": (off + lim) < len(hits),
+            "intersection_pushdown": True,
+        }
     if not x_on_behalf_of:
         raise HTTPException(400, "X-On-Behalf-Of header required")
     hits = [
@@ -105,13 +121,23 @@ def search(
 def get(
     note_id: str,
     scope: str = "user",
+    participants: str | None = None,
     x_on_behalf_of: str | None = Header(default=None),
 ) -> dict:
+    users: list[str] | None = None
+    if scope == "shared" or participants is not None:
+        users = sorted({u.strip() for u in (participants or "").split(",") if u.strip()})
+        if not users:
+            raise HTTPException(400, "participants query parameter required for shared scope")
     for n in _notes():
         if n["id"] != note_id:
             continue
         if scope == "desk":
             if n.get("groups"):
+                return n
+            break
+        if users is not None:
+            if all(_visible(n, u) for u in users):
                 return n
             break
         if not x_on_behalf_of:
