@@ -278,6 +278,9 @@ async def test_differencing_immunity_limit_taint_and_citations(core, stack, shar
     ev = cite.json()["evidence"]
     assert cite.json()["kind"] == "sql_aggregate"
     assert ev["plain_query"] and ev["columns"] and ev["rows"][0]["exp"] == 337_000_000
+    assert ev["query"] == {"kind": "exposure", "measures": [{"name": "exp", "op": "sum", "field": "exposure"}], "limit": 50}, (
+        "the question itself, which a widget asks again"
+    )
 
     # 3. IFC taint under HAVING / LIMIT: in Ana's personal space, Meridian (deal-falcon) is visible.
     #    Even when `limit=1` (sorted asc -> returns Kestrel) or `having` drops Meridian, deal-falcon label MUST remain in taint!

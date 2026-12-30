@@ -1212,6 +1212,8 @@ async def execute_query(conn, spec: QuerySpec, permitted: list[int]) -> dict[str
         "title": title,
         "plain_query": plain,
         "sql": display_sql,
+        # The question itself, so that a person can put it on their Home page and have it asked again.
+        "query": {**spec.model_dump(mode="json", exclude_none=True, exclude_defaults=True), "limit": spec.limit},
         "columns": cols,
         "rows": rows,
         **({"truncated": True} if more else {}),
