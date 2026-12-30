@@ -10,6 +10,7 @@ An approved call is written to the outbox once (the approval id is the idempoten
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -101,20 +102,45 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
     )
 
     async def gated(call, tool: str, kind: str, args: dict, recipients: list[str], summary: dict) -> CallToolResult:
-        unknown = [r for r in recipients if await core.principal(r) is None]
+        # Guard.check("email_send") just refreshed runtime_config with max_age=0 (preserving actions_frozen
+        # immediacy); read it immediately so CoreClient reuses that warm snapshot without an extra HTTP call.
+        # Fail closed if runtime_config cannot be read so export_deny_regex is never silently bypassed.
+        rt_cfg = await core.runtime_config(max_age=2.0)
+        deny_re = str(rt_cfg.get("export_deny_regex") or "")
+
+        # Verify all recipients concurrently (bounded) in parallel with fetching the task's label set.
+        sem = asyncio.Semaphore(16)
+
+        async def _check_recipient(r: str):
+            async with sem:
+                return await core.principal(r)
+
+        gathered = await asyncio.gather(
+            *(_check_recipient(r) for r in recipients),
+            core.label_set_info(call.claims.task_id),
+            return_exceptions=True,
+        )
+        principal_results = gathered[:-1]
+        label_info_res = gathered[-1]
+
+        unknown: list[str] = []
+        for r, res in zip(recipients, principal_results, strict=True):
+            if isinstance(res, BaseException):
+                raise res
+            if res is None:
+                unknown.append(r)
         if unknown:
             return text_result(f"unknown recipients: {', '.join(unknown)}", is_error=True)
+
         # DLP scan on outbound text BEFORE creating any approval or enqueueing.
-        try:
-            rt_cfg = await core.runtime_config(max_age=2.0)
-            deny_re = str(rt_cfg.get("export_deny_regex") or "")
-        except Exception:  # noqa: BLE001
-            deny_re = ""
         outbound_text = "\n".join(str(args.get(k) or "") for k in ("subject", "body"))
         dlp_err = scan_outbound_dlp(outbound_text, deny_re)
         if dlp_err:
             return _result(call, dlp_err, status="declined", is_error=True)
-        label_info = await core.label_set_info(call.claims.task_id)
+
+        if isinstance(label_info_res, BaseException):
+            raise label_info_res
+        label_info = label_info_res
         label_ids = label_info["label_ids"]
         untrusted = bool(label_info.get("untrusted_data_read", bool(label_ids)))
         if not await core.flow_allowed(label_ids, recipients):

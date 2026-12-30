@@ -10,7 +10,9 @@ import hashlib
 import json
 import os
 import secrets
+import threading
 from pathlib import Path
+from typing import Annotated
 
 from conclave_telemetry import instrument_asgi_app, setup_telemetry
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
@@ -22,20 +24,53 @@ app = FastAPI(
     telemetry={"tracing": False, "operation_spans": False, "logs": False, "metrics": False},
 )
 instrument_asgi_app(app, service_name=_CRM_MOCK_SERVICE)
-_NOTES_CACHE: tuple[str, int, int, list[dict]] | None = None
+_NOTES_LOCK = threading.Lock()
+_NOTES_CACHE: tuple[str, int, int, list[dict], list[dict] | None] | None = None
 
 
-def _notes() -> list[dict]:
+def _notes_snapshot() -> tuple[tuple[str, int, int], list[dict], list[dict] | None]:
     global _NOTES_CACHE
     default = Path(__file__).resolve().parents[4] / "seed" / "crm.json"
     path = Path(os.environ.get("CRM_DATA", str(default)))
     st = path.stat()
     key = (str(path), st.st_mtime_ns, st.st_size)
-    if _NOTES_CACHE and _NOTES_CACHE[:3] == key:
-        return _NOTES_CACHE[3]
+    with _NOTES_LOCK:
+        cached = _NOTES_CACHE
+        if cached is not None and cached[:3] == key:
+            return key, cached[3], cached[4]
     loaded = json.loads(path.read_text())["notes"]
-    _NOTES_CACHE = (*key, loaded)
-    return loaded
+    with _NOTES_LOCK:
+        cached = _NOTES_CACHE
+        if cached is not None and cached[:3] == key:
+            return key, cached[3], cached[4]
+        _NOTES_CACHE = (*key, loaded, None)
+        return key, loaded, None
+
+
+def _notes() -> list[dict]:
+    _, notes, _ = _notes_snapshot()
+    return notes
+
+
+def _change_items() -> list[dict]:
+    global _NOTES_CACHE
+    key, notes, cached_items = _notes_snapshot()
+    if cached_items is not None:
+        return cached_items
+    items = [
+        {
+            "id": n["id"],
+            "digest": hashlib.sha256(json.dumps(n, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest(),
+            "acl": list(n.get("acl") or []),
+            "groups": list(n.get("groups") or []),
+            "excluded_groups": list(n.get("excluded_groups") or []),
+        }
+        for n in notes
+    ]
+    with _NOTES_LOCK:
+        if _NOTES_CACHE is not None and _NOTES_CACHE[:3] == key and _NOTES_CACHE[4] is None:
+            _NOTES_CACHE = (*key, _NOTES_CACHE[3], items)
+    return items
 
 
 def _service(authorization: str = Header(default="")) -> None:
@@ -65,19 +100,7 @@ def healthz() -> dict:
 @app.get("/api/changes", dependencies=[Depends(_service)])
 def list_changes() -> dict:
     """Metadata-only digest list for change detection (never returns note titles or bodies)."""
-    items = []
-    for n in _notes():
-        digest = hashlib.sha256(json.dumps(n, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
-        items.append(
-            {
-                "id": n["id"],
-                "digest": digest,
-                "acl": list(n.get("acl") or []),
-                "groups": list(n.get("groups") or []),
-                "excluded_groups": list(n.get("excluded_groups") or []),
-            }
-        )
-    return {"notes": items}
+    return {"notes": _change_items()}
 
 
 def _parse_participants(participants: list[str] | None, encoding: str = "auto") -> list[str]:
@@ -97,7 +120,7 @@ def search(
     limit: int = 20,
     offset: int = 0,
     scope: str = "user",
-    participants: list[str] | None = Query(default=None),
+    participants: Annotated[list[str] | None, Query()] = None,
     participants_encoding: str = "auto",
     x_on_behalf_of: str | None = Header(default=None),
 ) -> dict:
@@ -141,7 +164,7 @@ def search(
 def get(
     note_id: str,
     scope: str = "user",
-    participants: list[str] | None = Query(default=None),
+    participants: Annotated[list[str] | None, Query()] = None,
     participants_encoding: str = "auto",
     x_on_behalf_of: str | None = Header(default=None),
 ) -> dict:

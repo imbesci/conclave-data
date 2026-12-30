@@ -167,13 +167,18 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             rows = await (
                 await conn.execute(
                     f"""
-                    select body->>'{group_by}' as grp,
-                           sum({num_json(sum_field)}) as total,
+                    select grp,
+                           sum(val) as total,
                            count(*) as n,
-                           count(*) - count({num_json(sum_field)}) as missing,
+                           count(*) - count(val) as missing,
                            array_agg(distinct label_id) as label_ids
-                    from record
-                    where label_id = any(%s::int[]) and kind = %s and body ? %s
+                    from (
+                      select body->>'{group_by}' as grp,
+                             {num_json(sum_field)} as val,
+                             label_id
+                      from record
+                      where label_id = any(%s::int[]) and kind = %s and body ? %s
+                    ) s
                     group by 1 order by 2 desc nulls last
                     """,
                     (list(call.permitted), kind, sum_field),
@@ -347,7 +352,8 @@ def main() -> None:
     from .changes import start_change_watcher
 
     core = CoreClient(SERVER)
-    stop = start_change_watcher(core, store_url)
+    watcher_core = CoreClient(SERVER)
+    stop = start_change_watcher(watcher_core, store_url)
     try:
         serve(create(core=core), 8201)
     finally:

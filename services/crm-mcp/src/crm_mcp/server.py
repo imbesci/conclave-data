@@ -17,6 +17,9 @@ import json
 import logging
 import os
 import re
+import time
+import weakref
+from urllib.parse import urlsplit
 
 import httpx
 from conclave_contracts import SpaceKind
@@ -26,6 +29,7 @@ from mcp.types import CallToolResult
 SERVER = "crm"
 MAX_SCAN_PER_PARTICIPANT = 2000
 PAGE_SIZE = 500
+_LABEL_INTERN_CONCURRENCY = 16
 _GROUP_ID_RE = re.compile(r"^[A-Za-z0-9_.:/@-]{1,120}$")
 log = logging.getLogger("conclave.crm")
 
@@ -81,20 +85,44 @@ class CrmClient:
         self.base = (base or os.environ.get("CRM_URL", "http://localhost:8290")).rstrip("/")
         self.key = key or os.environ.get("CRM_API_KEY", "dev-crm-key")
         self.transport = transport
+        host = (urlsplit(self.base).hostname or "").lower()
+        self._internal = (
+            host in ("localhost", "127.0.0.1", "::1")
+            or host.endswith((".internal", ".local", ".svc", ".cluster.local"))
+            or "." not in host
+        )
+        self._clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = (
+            weakref.WeakKeyDictionary()
+        )
+
+    def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        base_headers = {"Authorization": f"Bearer {self.key}"}
+        if extra:
+            base_headers.update(extra)
+        if self._internal:
+            from conclave_telemetry import inject_trace_headers
+
+            return inject_trace_headers(base_headers)
+        return base_headers
 
     def _client(self) -> httpx.AsyncClient:
-        from urllib.parse import urlsplit
+        loop = asyncio.get_running_loop()
+        client = self._clients.get(loop)
+        if client is not None and not client.is_closed:
+            return client
+        if self.transport is not None:
+            client = httpx.AsyncClient(timeout=10, transport=self.transport)
+        else:
+            limits = httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=4.0)
+            client = httpx.AsyncClient(timeout=10, limits=limits)
+        self._clients[loop] = client
+        return client
 
-        from conclave_telemetry import inject_trace_headers
-
-        host = (urlsplit(self.base).hostname or "").lower()
-        internal = host in ("localhost", "127.0.0.1", "::1") or host.endswith((".internal", ".local", ".svc", ".cluster.local")) or "." not in host
-        base_headers = {"Authorization": f"Bearer {self.key}"}
-        return httpx.AsyncClient(
-            timeout=10,
-            transport=self.transport,
-            headers=inject_trace_headers(base_headers) if internal else base_headers,
-        )
+    async def aclose(self) -> None:
+        loop = asyncio.get_running_loop()
+        client = self._clients.pop(loop, None)
+        if client is not None and not client.is_closed:
+            await client.aclose()
 
     async def _search_paginated(
         self, client: httpx.AsyncClient, params: dict, headers: dict
@@ -106,7 +134,7 @@ class CrmClient:
             r = await client.get(
                 f"{self.base}/api/notes",
                 params={**params, "limit": PAGE_SIZE, "offset": offset},
-                headers=headers,
+                headers=self._headers(headers),
             )
             r.raise_for_status()
             data = r.json()
@@ -121,18 +149,18 @@ class CrmClient:
         return collected, truncated
 
     async def search_as(self, user: str, q: str, limit: int = PAGE_SIZE) -> list[dict]:
-        async with self._client() as c:
-            notes, _trunc = await self._search_paginated(c, {"q": q}, {"X-On-Behalf-Of": user})
-            return notes
+        c = self._client()
+        notes, _trunc = await self._search_paginated(c, {"q": q}, {"X-On-Behalf-Of": user})
+        return notes
 
     async def search_many(self, users: list[str], q: str) -> list[list[dict]]:
         if not users:
             return []
-        async with self._client() as c:
-            pairs = await asyncio.gather(
-                *(self._search_paginated(c, {"q": q}, {"X-On-Behalf-Of": u}) for u in users)
-            )
-            return [notes for notes, _trunc in pairs]
+        c = self._client()
+        pairs = await asyncio.gather(
+            *(self._search_paginated(c, {"q": q}, {"X-On-Behalf-Of": u}) for u in users)
+        )
+        return [notes for notes, _trunc in pairs]
 
     async def search_shared(self, users: list[str], q: str) -> tuple[list[dict], bool]:
         """Search CRM notes visible to EVERY participant, using server-side intersection pushdown when supported.
@@ -144,97 +172,98 @@ class CrmClient:
         clean_users = sorted({u.strip() for u in users if u and u.strip()})
         if not clean_users:
             return [], False
-        async with self._client() as c:
-            r = await c.get(
-                f"{self.base}/api/notes",
-                params=_shared_query_params(q, clean_users, limit=PAGE_SIZE, offset=0),
-            )
-            if r.status_code == 200:
-                data = r.json()
-                if data.get("intersection_pushdown") is True:
-                    collected = list(data.get("notes") or [])
-                    offset = len(collected)
-                    truncated = False
-                    while data.get("has_more") and len(collected) < MAX_SCAN_PER_PARTICIPANT:
-                        r2 = await c.get(
-                            f"{self.base}/api/notes",
-                            params=_shared_query_params(q, clean_users, limit=PAGE_SIZE, offset=offset),
-                        )
-                        r2.raise_for_status()
-                        data = r2.json()
-                        batch = data.get("notes") or []
-                        collected.extend(batch)
-                        if not batch:
-                            break
-                        offset += len(batch)
-                    if data.get("has_more"):
-                        truncated = True
-                    # Defense-in-depth (M13): fail closed — require an explicit ACL covering every participant
-                    # (or explicit non-empty desk groups); never accept un-ACL'd notes as public.
-                    verified: list[dict] = []
-                    for n in collected:
-                        acl = _clean_user_acl(n.get("acl"))
-                        groups = _clean_group_list(n.get("groups"))
-                        if acl and all(u in acl for u in clean_users):
-                            verified.append(n)
-                        elif groups:
-                            verified.append(n)
-                    return verified, truncated
-            elif r.status_code not in (400, 404, 405, 422):
-                r.raise_for_status()
+        c = self._client()
+        r = await c.get(
+            f"{self.base}/api/notes",
+            params=_shared_query_params(q, clean_users, limit=PAGE_SIZE, offset=0),
+            headers=self._headers(),
+        )
+        if r.status_code == 200:
+            data = r.json()
+            if data.get("intersection_pushdown") is True:
+                collected = list(data.get("notes") or [])
+                offset = len(collected)
+                truncated = False
+                while data.get("has_more") and len(collected) < MAX_SCAN_PER_PARTICIPANT:
+                    r2 = await c.get(
+                        f"{self.base}/api/notes",
+                        params=_shared_query_params(q, clean_users, limit=PAGE_SIZE, offset=offset),
+                        headers=self._headers(),
+                    )
+                    r2.raise_for_status()
+                    data = r2.json()
+                    batch = data.get("notes") or []
+                    collected.extend(batch)
+                    if not batch:
+                        break
+                    offset += len(batch)
+                if data.get("has_more"):
+                    truncated = True
+                # Defense-in-depth (M13): fail closed — require an explicit ACL covering every participant
+                # (or explicit non-empty desk groups); never accept un-ACL'd notes as public.
+                verified: list[dict] = []
+                for n in collected:
+                    acl = _clean_user_acl(n.get("acl"))
+                    groups = _clean_group_list(n.get("groups"))
+                    if (acl and all(u in acl for u in clean_users)) or groups:
+                        verified.append(n)
+                return verified, truncated
+        elif r.status_code not in (400, 404, 405, 422):
+            r.raise_for_status()
 
-            pairs = await asyncio.gather(
-                *(self._search_paginated(c, {"q": q}, {"X-On-Behalf-Of": u}) for u in clean_users)
+        pairs = await asyncio.gather(
+            *(self._search_paginated(c, {"q": q}, {"X-On-Behalf-Of": u}) for u in clean_users)
+        )
+        notes_by_user = [notes for notes, _t in pairs]
+        any_truncated = any(t for _notes, t in pairs)
+        if not notes_by_user:
+            return [], any_truncated
+        common = set.intersection(*({n["id"] for n in notes} for notes in notes_by_user))
+        return [
+            n for n in notes_by_user[0]
+            if n["id"] in common and (
+                (_clean_user_acl(n.get("acl")) and all(u in _clean_user_acl(n.get("acl")) for u in clean_users))
+                or bool(_clean_group_list(n.get("groups")))
             )
-            notes_by_user = [notes for notes, _t in pairs]
-            any_truncated = any(t for _notes, t in pairs)
-            if not notes_by_user:
-                return [], any_truncated
-            common = set.intersection(*({n["id"] for n in notes} for notes in notes_by_user))
-            return [
-                n for n in notes_by_user[0]
-                if n["id"] in common and (
-                    (_clean_user_acl(n.get("acl")) and all(u in _clean_user_acl(n.get("acl")) for u in clean_users))
-                    or bool(_clean_group_list(n.get("groups")))
-                )
-            ], any_truncated
+        ], any_truncated
 
     async def search_desk(self, q: str) -> list[dict]:
-        async with self._client() as c:
-            notes, _trunc = await self._search_paginated(c, {"q": q, "scope": "desk"}, {})
-            return notes
+        c = self._client()
+        notes, _trunc = await self._search_paginated(c, {"q": q, "scope": "desk"}, {})
+        return notes
 
     async def get_as(self, user: str, note_id: str) -> dict | None:
-        async with self._client() as c:
-            r = await c.get(f"{self.base}/api/notes/{note_id}", headers={"X-On-Behalf-Of": user})
-            if r.status_code == 404:
-                return None
-            r.raise_for_status()
-            return r.json()
+        c = self._client()
+        r = await c.get(f"{self.base}/api/notes/{note_id}", headers=self._headers({"X-On-Behalf-Of": user}))
+        if r.status_code == 404:
+            return None
+        r.raise_for_status()
+        return r.json()
 
     async def get_shared(self, users: list[str], note_id: str) -> dict | None:
         """Fetch one note iff visible to EVERY participant, using server-side pushdown with OBO fallback."""
         clean_users = sorted({u.strip() for u in users if u and u.strip()})
         if not clean_users:
             return None
-        async with self._client() as c:
-            r = await c.get(
-                f"{self.base}/api/notes/{note_id}",
-                params=_shared_query_params("", clean_users),
-            )
-            if r.status_code == 404:
-                return None
-            if r.status_code == 200:
-                note = r.json()
-                acl = _clean_user_acl(note.get("acl"))
-                groups = _clean_group_list(note.get("groups"))
-                if acl and all(u in acl for u in clean_users):
-                    return note
-                if groups:
-                    return note
-                return None
-            if r.status_code not in (400, 405, 422):
-                r.raise_for_status()
+        c = self._client()
+        r = await c.get(
+            f"{self.base}/api/notes/{note_id}",
+            params=_shared_query_params("", clean_users),
+            headers=self._headers(),
+        )
+        if r.status_code == 404:
+            return None
+        if r.status_code == 200:
+            note = r.json()
+            acl = _clean_user_acl(note.get("acl"))
+            groups = _clean_group_list(note.get("groups"))
+            if acl and all(u in acl for u in clean_users):
+                return note
+            if groups:
+                return note
+            return None
+        if r.status_code not in (400, 405, 422):
+            r.raise_for_status()
         per_user = await self.get_many(clean_users, note_id)
         if not (per_user and all(per_user)):
             return None
@@ -248,30 +277,30 @@ class CrmClient:
     async def get_many(self, users: list[str], note_id: str) -> list[list[dict]]:
         if not users:
             return []
-        async with self._client() as c:
+        c = self._client()
 
-            async def _one(u: str) -> list[dict]:
-                r = await c.get(f"{self.base}/api/notes/{note_id}", headers={"X-On-Behalf-Of": u})
-                if r.status_code == 404:
-                    return []
-                r.raise_for_status()
-                return [r.json()]
+        async def _one(u: str) -> list[dict]:
+            r = await c.get(f"{self.base}/api/notes/{note_id}", headers=self._headers({"X-On-Behalf-Of": u}))
+            if r.status_code == 404:
+                return []
+            r.raise_for_status()
+            return [r.json()]
 
-            return list(await asyncio.gather(*(_one(u) for u in users)))
+        return list(await asyncio.gather(*(_one(u) for u in users)))
 
     async def get_desk(self, note_id: str) -> dict | None:
-        async with self._client() as c:
-            r = await c.get(f"{self.base}/api/notes/{note_id}", params={"scope": "desk"})
-            if r.status_code == 404:
-                return None
-            r.raise_for_status()
-            return r.json()
+        c = self._client()
+        r = await c.get(f"{self.base}/api/notes/{note_id}", params={"scope": "desk"}, headers=self._headers())
+        if r.status_code == 404:
+            return None
+        r.raise_for_status()
+        return r.json()
 
     async def list_changes(self) -> list[dict]:
-        async with self._client() as c:
-            r = await c.get(f"{self.base}/api/changes")
-            r.raise_for_status()
-            return list(r.json().get("notes") or [])
+        c = self._client()
+        r = await c.get(f"{self.base}/api/changes", headers=self._headers())
+        r.raise_for_status()
+        return list(r.json().get("notes") or [])
 
 
 def _format_note(n: dict, lid: int) -> dict:
@@ -297,92 +326,135 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
     core = core or CoreClient(SERVER)
     crm = crm or CrmClient()
     guard = Guard(SERVER, core)
-    user_label_cache: dict[tuple[tuple[str, ...], tuple[str, ...]], int] = {}
-    group_label_cache: dict[tuple[tuple[str, ...], tuple[str, ...]], int] = {}
+    # Cache entries hold (label_id, monotonic_timestamp) so concurrent cold-cache interns still trigger an epoch refresh.
+    user_label_cache: dict[tuple[tuple[str, ...], tuple[str, ...]], tuple[int, float]] = {}
+    group_label_cache: dict[tuple[tuple[str, ...], tuple[str, ...]], tuple[int, float]] = {}
     server = build_server(
         SERVER,
         "Client relationship notes (calls, meetings). Only notes every participant (or division policy for desk-shared notes) can see are returned.",
         jwks=jwks,
     )
 
-    async def label_for_users(acl: list[str], excluded_groups: list[str] | None = None) -> int:
-        u_key = tuple(sorted(set(acl)))
-        n_key = tuple(sorted({g.strip() for g in (excluded_groups or []) if g and g.strip()}))
-        key = (u_key, n_key)
-        if key not in user_label_cache:
-            user_label_cache[key] = await core.intern_label(
-                any_of=[f"user:{u}" for u in u_key], none_of=list(n_key)
-            )
-        return user_label_cache[key]
-
-    async def label_for_groups(groups: list[str], excluded_groups: list[str] | None = None) -> int:
-        g_key = tuple(sorted({g.strip() for g in groups if g and g.strip()}))
-        n_key = tuple(sorted({g.strip() for g in (excluded_groups or []) if g and g.strip()}))
-        key = (g_key, n_key)
-        if key not in group_label_cache:
-            group_label_cache[key] = await core.intern_label(all_of=list(g_key), none_of=list(n_key))
-        return group_label_cache[key]
-
-    async def _label_one(n: dict) -> int | None:
-        excluded = _clean_group_list(n.get("excluded_groups"))
-        if excluded is None:
-            log.warning("crm-mcp: dropping note %r with malformed excluded_groups", n.get("id"))
-            return None
-        groups = _clean_group_list(n.get("groups"))
-        acl = _clean_user_acl(n.get("acl"))
-        if groups is None or acl is None:
-            log.warning("crm-mcp: dropping note %r with malformed groups/acl", n.get("id"))
-            return None
-        if not groups and not acl:
-            log.warning("crm-mcp: dropping note %r missing both groups and acl (fail-closed)", n.get("id"))
-            return None
-        try:
-            if groups:
-                return await label_for_groups(groups, excluded)
-            return await label_for_users(acl, excluded)
-        except httpx.HTTPStatusError as exc:
-            # Fail closed if policy-svc rejects unknown/invalid excluded_groups (or any group id).
-            if exc.response.status_code in (400, 422):
-                log.warning("crm-mcp: dropping note %r after policy-svc rejected label (%s)", n.get("id"), exc.response.status_code)
-                return None
-            raise
-
-    async def _label_and_filter(notes: list[dict], call) -> list[dict]:
+    async def _intern_and_filter(
+        notes: list[dict],
+        call,
+        *,
+        desk_only: bool,
+        guard_started: float,
+    ) -> list[dict]:
         if not notes:
             return []
-        labeled: list[tuple[dict, int]] = []
-        for n in notes:
-            lid = await _label_one(n)
-            if lid is not None:
-                labeled.append((n, lid))
-        if not labeled:
-            return []
-        # Interning may have just added labels to this epoch, so read its permitted set fresh.
-        permitted = set((await core.epoch(call.claims.space, call.claims.epoch, max_age=0)).permitted_label_ids)
-        return [_format_note(n, lid) for n, lid in labeled if lid in permitted]
+        parsed: list[tuple[dict, str, tuple[tuple[str, ...], tuple[str, ...]]]] = []
+        missing_groups: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+        seen_mg: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
+        missing_users: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+        seen_mu: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
 
-    async def shared_desk(notes: list[dict], call) -> list[dict]:
-        desk_notes = [n for n in notes if _clean_group_list(n.get("groups"))]
-        if not desk_notes:
-            return []
-        labeled: list[tuple[dict, int]] = []
-        for n in desk_notes:
+        for n in notes:
             excluded = _clean_group_list(n.get("excluded_groups"))
-            groups = _clean_group_list(n.get("groups"))
-            if excluded is None or not groups:
+            if excluded is None:
+                log.warning("crm-mcp: dropping note %r with malformed excluded_groups", n.get("id"))
                 continue
-            try:
-                lid = await label_for_groups(groups, excluded)
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code in (400, 422):
-                    log.warning("crm-mcp: dropping desk note %r after policy-svc rejected label", n.get("id"))
+            groups = _clean_group_list(n.get("groups"))
+            if desk_only:
+                if not groups:
                     continue
-                raise
-            labeled.append((n, lid))
+                key = (tuple(groups), tuple(excluded))
+                parsed.append((n, "group", key))
+                if key not in group_label_cache and key not in seen_mg:
+                    seen_mg.add(key)
+                    missing_groups.append(key)
+                continue
+            acl = _clean_user_acl(n.get("acl"))
+            if groups is None or acl is None:
+                log.warning("crm-mcp: dropping note %r with malformed groups/acl", n.get("id"))
+                continue
+            if not groups and not acl:
+                log.warning("crm-mcp: dropping note %r missing both groups and acl (fail-closed)", n.get("id"))
+                continue
+            if groups:
+                key = (tuple(groups), tuple(excluded))
+                parsed.append((n, "group", key))
+                if key not in group_label_cache and key not in seen_mg:
+                    seen_mg.add(key)
+                    missing_groups.append(key)
+            else:
+                key = (tuple(acl), tuple(excluded))
+                parsed.append((n, "user", key))
+                if key not in user_label_cache and key not in seen_mu:
+                    seen_mu.add(key)
+                    missing_users.append(key)
+
+        if not parsed:
+            return []
+
+        interned_any = False
+        if missing_groups or missing_users:
+            sem = asyncio.Semaphore(_LABEL_INTERN_CONCURRENCY)
+
+            async def _intern_group(key: tuple[tuple[str, ...], tuple[str, ...]]) -> bool:
+                g_key, n_key = key
+                async with sem:
+                    try:
+                        lid = await core.intern_label(all_of=list(g_key), none_of=list(n_key))
+                    except httpx.HTTPStatusError as exc:
+                        if exc.response.status_code in (400, 422):
+                            log.warning(
+                                "crm-mcp: dropping notes after policy-svc rejected group label (%s)",
+                                exc.response.status_code,
+                            )
+                            return False
+                        raise
+                    group_label_cache[key] = (lid, time.monotonic())
+                    return True
+
+            async def _intern_user(key: tuple[tuple[str, ...], tuple[str, ...]]) -> bool:
+                u_key, n_key = key
+                async with sem:
+                    try:
+                        lid = await core.intern_label(
+                            any_of=[f"user:{u}" for u in u_key], none_of=list(n_key)
+                        )
+                    except httpx.HTTPStatusError as exc:
+                        if exc.response.status_code in (400, 422):
+                            log.warning(
+                                "crm-mcp: dropping notes after policy-svc rejected user label (%s)",
+                                exc.response.status_code,
+                            )
+                            return False
+                        raise
+                    user_label_cache[key] = (lid, time.monotonic())
+                    return True
+
+            results = await asyncio.gather(
+                *(_intern_group(k) for k in missing_groups),
+                *(_intern_user(k) for k in missing_users),
+            )
+            interned_any = any(results)
+
+        labeled: list[tuple[dict, int, float]] = []
+        for n, kind, key in parsed:
+            entry = group_label_cache.get(key) if kind == "group" else user_label_cache.get(key)
+            if entry is not None:
+                labeled.append((n, entry[0], entry[1]))
         if not labeled:
             return []
-        permitted = set((await core.epoch(call.claims.space, call.claims.epoch, max_age=0)).permitted_label_ids)
-        return [_format_note(n, lid) for n, lid in labeled if lid in permitted]
+
+        # Guard.check() already fetched the epoch with max_age=0; only re-fetch when at least one
+        # label was newly interned (or populated concurrently after guard.check() started).
+        if interned_any or any(cached_at >= guard_started for _n, _lid, cached_at in labeled):
+            permitted = set(
+                (await core.epoch(call.claims.space, call.claims.epoch, max_age=0)).permitted_label_ids
+            )
+        else:
+            permitted = set(call.permitted)
+        return [_format_note(n, lid) for n, lid, _ts in labeled if lid in permitted]
+
+    async def _label_and_filter(notes: list[dict], call, *, guard_started: float = 0.0) -> list[dict]:
+        return await _intern_and_filter(notes, call, desk_only=False, guard_started=guard_started)
+
+    async def shared_desk(notes: list[dict], call, *, guard_started: float = 0.0) -> list[dict]:
+        return await _intern_and_filter(notes, call, desk_only=True, guard_started=guard_started)
 
     @server.tool(
         name="search",
@@ -390,6 +462,7 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
         "the history of the relationship. Returns whole notes. Use it to prepare for a call.",
     )
     async def search(query: str = "", limit: int = 10) -> CallToolResult:
+        guard_started = time.monotonic()
         try:
             call = await guard.check("search")
         except PermissionError as exc:
@@ -397,10 +470,10 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
         limit = max(1, min(limit, 50))
         if call.epoch.kind == SpaceKind.DIVISION:
             desk_notes = await crm.search_desk(query)
-            items = (await shared_desk(desk_notes, call))[:limit]
+            items = (await shared_desk(desk_notes, call, guard_started=guard_started))[:limit]
             return await labeled_result(call, core, SERVER, items)
         notes, truncated = await crm.search_shared(call.epoch.participants, query)
-        items = (await _label_and_filter(notes, call))[:limit]
+        items = (await _label_and_filter(notes, call, guard_started=guard_started))[:limit]
         res = await labeled_result(call, core, SERVER, items)
         if truncated and res.content:
             # Return truncation as structured JSON fields so callers/tools never encounter broken JSON (M13).
@@ -421,18 +494,19 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
 
     @server.tool(name="get", description="Read one client call or meeting note by its id, such as one that is cited. Search returns whole notes already.")
     async def get(note_id: str) -> CallToolResult:
+        guard_started = time.monotonic()
         try:
             call = await guard.check("get")
         except PermissionError as exc:
             return refused(exc)
         if call.epoch.kind == SpaceKind.DIVISION:
             note = await crm.get_desk(note_id)
-            items = await shared_desk([note] if note else [], call)
+            items = await shared_desk([note] if note else [], call, guard_started=guard_started)
             if not items:
                 return text_result("no such note", is_error=True)
             return await labeled_result(call, core, SERVER, items)
         note = await crm.get_shared(call.epoch.participants, note_id)
-        items = await _label_and_filter([note] if note else [], call)
+        items = await _label_and_filter([note] if note else [], call, guard_started=guard_started)
         if not items:
             return text_result("no such note", is_error=True)
         return await labeled_result(call, core, SERVER, items)
@@ -444,8 +518,9 @@ def main() -> None:
     from .changes import start_change_watcher
 
     core = CoreClient(SERVER)
+    watcher_core = CoreClient(SERVER)
     crm = CrmClient()
-    stop = start_change_watcher(core, crm)
+    stop = start_change_watcher(watcher_core, crm)
     try:
         serve(create(core=core, crm=crm), 8203)
     finally:

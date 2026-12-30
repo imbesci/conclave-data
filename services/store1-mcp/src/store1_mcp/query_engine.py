@@ -394,14 +394,30 @@ def _compile_filter(flt: FilterSpec, params: dict[str, Any], prefix: str) -> str
     return f"({expr} is distinct from %({k})s)"
 
 
-def _measure_sql(m: MeasureSpec) -> str:
+def _numeric_measure_fields(spec: QuerySpec) -> list[str]:
+    """Distinct numeric fields referenced by any measure (including count/count_distinct on numeric fields)."""
+    used = [
+        f
+        for m in spec.measures
+        for f in (m.field, m.weight_field)
+        if f and CATALOG[f].kind == "number"
+    ]
+    return list(dict.fromkeys(used))
+
+
+def _measure_sql(m: MeasureSpec, preparsed: set[str] | None = None) -> str:
+    def _col(field: str) -> str:
+        if preparsed and field in preparsed:
+            return f'"_num_{field}"'
+        return CATALOG[field].sql_expr
+
     if m.op == "count":
         if not m.field:
             return "count(*)"
-        return f"count({CATALOG[m.field].sql_expr})"
+        return f"count({_col(m.field)})"
     if m.op == "count_distinct":
-        return f"count(distinct {CATALOG[m.field].sql_expr})"  # type: ignore[index]
-    expr = CATALOG[m.field].sql_expr  # type: ignore[index]
+        return f"count(distinct {_col(m.field)})"  # type: ignore[arg-type]
+    expr = _col(m.field)  # type: ignore[arg-type]
     if m.op == "sum":
         return f"sum({expr})"
     if m.op == "avg":
@@ -413,7 +429,7 @@ def _measure_sql(m: MeasureSpec) -> str:
     if m.op == "median":
         return f"percentile_cont(0.5) within group (order by {expr})"
     if m.op == "weighted_avg":
-        wexpr = CATALOG[m.weight_field].sql_expr  # type: ignore[index]
+        wexpr = _col(m.weight_field)  # type: ignore[arg-type]
         return f"(sum(({expr}) * ({wexpr})) / nullif(sum(case when ({expr}) is not null then ({wexpr}) end), 0))"
     raise QueryError(f"unsupported measure op {m.op}")
 
@@ -436,6 +452,8 @@ def _base_cte_sql(
     *,
     as_of_override: str | None = None,
     cte_prefix: str = "",
+    preparsed_fields: tuple[str, ...] = (),
+    materialize: bool = False,
 ) -> tuple[str, str, list[str]]:
     """Build the RLS-first + user-filter base and taint CTEs for current table, `as_of`, or `series_by`.
 
@@ -444,6 +462,8 @@ def _base_cte_sql(
     grouping, ordering, or superseding an earlier matching snapshot).
     """
     p = cte_prefix
+    mat = " materialized" if materialize else ""
+    extra_nums = "".join(f', {CATALOG[f].sql_expr} as "_num_{f}"' for f in preparsed_fields)
     filter_clauses = [_compile_filter(flt, params, f"{p}f{i}") for i, flt in enumerate(spec.filters)]
     user_where = (" and " + " and ".join(filter_clauses)) if filter_clauses else ""
 
@@ -472,14 +492,14 @@ def _base_cte_sql(
         # that was each record's state at every period end is then carried forward and filtered by user_where. A
         # snapshot that something newer had replaced by then is left out, also when the newer one is hidden.
         cte = f"""
-        {p}visible as (
+        {p}visible as{mat} (
           select record_id, as_of, superseded_on, kind, title, body, label_id
           from record_history
           where label_id = any(%(permitted)s::int[])
             and kind = %(kind)s
             {end_bound}
         ),
-        {p}period_latest as (
+        {p}period_latest as{mat} (
           select date_trunc('{grain}', as_of::timestamp)::date as period, {period_end} as period_end,
                  record_id, as_of, kind, title, body, label_id
           from {p}visible
@@ -490,7 +510,7 @@ def _base_cte_sql(
           from {p}period_latest
           where true {user_where}
         ),
-        {p}periods as (
+        {p}periods as{mat} (
           select period, period_end from {p}driven {period_bound}
           union
           select as_of as period, {period_end} as period_end
@@ -500,13 +520,13 @@ def _base_cte_sql(
             from {p}driven
           ) between_them
         ),
-        {p}snap as (
+        {p}snap as{mat} (
           select v.record_id, v.as_of, v.kind, v.title, v.body, v.label_id, p.period
           from {p}periods p
           join {p}visible v on v.as_of <= p.period_end and (v.superseded_on is null or v.superseded_on > p.period_end)
         ),
-        {p}base as (
-          select * from {p}snap where true {user_where}
+        {p}base as{mat} (
+          select record_id, as_of, kind, title, body, label_id, period{extra_nums} from {p}snap where true {user_where}
         )"""
         taint_cte = f""",
         {p}matched_first as (
@@ -541,21 +561,38 @@ def _base_cte_sql(
     target_date = as_of_override or spec.as_of
     if target_date:
         params[f"{p}as_of"] = _parse_date(target_date, "as_of")
+        if not filter_clauses:
+            # With no user filters, every active snapshot enters base directly; superseded snapshots cannot
+            # affect taint, so we push the superseded_on predicate straight into the record_history scan.
+            cte = f"""
+            {p}base as{mat} (
+              select record_id, as_of, kind, title, body, label_id{extra_nums}
+              from record_history
+              where label_id = any(%(permitted)s::int[])
+                and kind = %(kind)s
+                and as_of <= %({p}as_of)s
+                and (superseded_on is null or superseded_on > %({p}as_of)s)
+            )"""
+            taint_cte = f""",
+            {p}taint as (
+              select label_id from {p}base
+            )"""
+            return cte, taint_cte, []
         cte = f"""
-        {p}visible as (
+        {p}visible as{mat} (
           select record_id, as_of, superseded_on, kind, title, body, label_id
           from record_history
           where label_id = any(%(permitted)s::int[])
             and kind = %(kind)s
             and as_of <= %({p}as_of)s
         ),
-        {p}snap as (
+        {p}snap as{mat} (
           select record_id, as_of, kind, title, body, label_id
           from {p}visible
           where superseded_on is null or superseded_on > %({p}as_of)s
         ),
-        {p}base as (
-          select * from {p}snap where true {user_where}
+        {p}base as{mat} (
+          select record_id, as_of, kind, title, body, label_id{extra_nums} from {p}snap where true {user_where}
         )"""
         taint_cte = f""",
         {p}matched_first as (
@@ -576,8 +613,8 @@ def _base_cte_sql(
         return cte, taint_cte, []
 
     cte = f"""
-    {p}base as (
-      select record_id, as_of, kind, title, body, label_id
+    {p}base as{mat} (
+      select record_id, as_of, kind, title, body, label_id{extra_nums}
       from record
       where label_id = any(%(permitted)s::int[])
         and kind = %(kind)s
@@ -596,6 +633,7 @@ def _aggregate_block(
     *,
     prefix: str = "",
     include_period: bool = False,
+    preparsed: set[str] | None = None,
 ) -> str:
     """Build `{prefix}grouped` and `{prefix}enriched` CTEs on top of `{prefix}base`."""
     p = prefix
@@ -606,7 +644,7 @@ def _aggregate_block(
         dim_cols.append((g, CATALOG[g].sql_expr))
 
     select_dims = [f'{expr} as "{name}"' for name, expr in dim_cols]
-    select_measures = [f'{_measure_sql(m)} as "{m.name}"' for m in spec.measures]
+    select_measures = [f'{_measure_sql(m, preparsed)} as "{m.name}"' for m in spec.measures]
     group_clause = f"group by {', '.join(str(i) for i in range(1, len(dim_cols) + 1))}" if dim_cols else ""
     having_non_empty = "having count(*) > 0" if not dim_cols else ""
 
@@ -902,19 +940,260 @@ def query_ref(spec: QuerySpec) -> str:
     return f"query:{spec.kind}:{digest}"
 
 
+def build_combined_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str, dict[str, Any]]:
+    """Build a single consolidated SQL query evaluating base/history CTEs once.
+
+    Returns ``(combined_sql, display_sql, params)`` where ``combined_sql`` returns one row with
+    ``rows_json`` (ordered JSON array of up to ``spec.limit + 1`` rows), ``label_ids`` (distinct
+    contributing label IDs from every visible row that entered the query), and ``missing_json``
+    (record count + per-measured-field unusable-number counts), and ``display_sql`` is the concise
+    data query shown in evidence citations.
+    """
+    params: dict[str, Any] = {"permitted": list(permitted), "kind": spec.kind, "limit": spec.limit + 1}
+    preparsed_list = tuple(_numeric_measure_fields(spec))
+    preparsed_set = set(preparsed_list)
+    m_fields = measured_fields(spec)
+
+    def _missing_select(source_sql: str) -> str:
+        if not m_fields:
+            return "'{}'::json"
+        pairs = ["'records', count(distinct record_id)::int"]
+        for f in m_fields:
+            col = f'"_num_{f}"' if f in preparsed_set else CATALOG[f].sql_expr
+            pairs.append(f"'{f}', count(distinct record_id) filter (where {col} is null)::int")
+        return f"(select json_build_object({', '.join(pairs)}) from {source_sql})"
+
+    if spec.compare_to:
+        cur_cte, cur_taint, _ = _base_cte_sql(
+            spec,
+            params,
+            as_of_override=spec.as_of,
+            cte_prefix="cur_",
+            preparsed_fields=preparsed_list,
+            materialize=True,
+        )
+        pri_cte, pri_taint, _ = _base_cte_sql(
+            spec,
+            params,
+            as_of_override=spec.compare_to,
+            cte_prefix="pri_",
+            preparsed_fields=preparsed_list,
+            materialize=True,
+        )
+        cur_agg = _aggregate_block(spec, params, prefix="cur_", include_period=False, preparsed=preparsed_set)
+        pri_agg = _aggregate_block(spec, params, prefix="pri_", include_period=False, preparsed=preparsed_set)
+
+        dims = list(spec.group_by)
+        if dims:
+            dim_list = ", ".join(f'"{g}"' for g in dims)
+            keys_cte = f"""
+        compare_keys as (
+          select distinct {dim_list} from cur_enriched
+          union
+          select distinct {dim_list} from pri_enriched
+        )"""
+            cur_join = " and ".join(f'k."{g}" is not distinct from c."{g}"' for g in dims)
+            pri_join = " and ".join(f'k."{g}" is not distinct from p."{g}"' for g in dims)
+            from_clause = (
+                f"from compare_keys k "
+                f"left join cur_enriched c on {cur_join} "
+                f"left join pri_enriched p on {pri_join}"
+            )
+            sel_parts: list[str] = [f'k."{g}" as "{g}"' for g in dims]
+        else:
+            keys_cte = """
+        compare_keys as (
+          select 1 as _k where exists (select 1 from cur_enriched) or exists (select 1 from pri_enriched)
+        )"""
+            from_clause = "from compare_keys k left join cur_enriched c on true left join pri_enriched p on true"
+            sel_parts = []
+        additive_names = {m.name for m in spec.measures if m.op in ("sum", "count", "count_distinct")}
+        metric_names = [m.name for m in spec.measures] + [r.name for r in spec.ratios]
+        for col in metric_names:
+            sel_parts.append(f'c."{col}" as "{col}"')
+            sel_parts.append(f'p."{col}" as "{col}_prior"')
+            if col in additive_names:
+                sel_parts.append(f'(coalesce(c."{col}"::numeric, 0) - coalesce(p."{col}"::numeric, 0)) as "{col}_change"')
+                sel_parts.append(
+                    f'((coalesce(c."{col}"::numeric, 0) - p."{col}"::numeric) / nullif(abs(p."{col}"::numeric), 0)) as "{col}_pct_change"'
+                )
+            else:
+                sel_parts.append(f'(c."{col}"::numeric - p."{col}"::numeric) as "{col}_change"')
+                sel_parts.append(
+                    f'((c."{col}"::numeric - p."{col}"::numeric) / nullif(abs(p."{col}"::numeric), 0)) as "{col}_pct_change"'
+                )
+        for s_m in spec.share_of_total:
+            sel_parts.append(f'c."{s_m}_share" as "{s_m}_share"')
+        sel_parts.append("coalesce(c.row_count, 0)::int as row_count")
+
+        having_sql = ""
+        if spec.having:
+            h_clauses = [_having_sql(h, params, i) for i, h in enumerate(spec.having)]
+            having_sql = "where " + " and ".join(h_clauses)
+
+        if spec.sort_by:
+            order_sql = "order by " + ", ".join(
+                f'"{s.field}" {s.direction} nulls last' for s in spec.sort_by
+            )
+        else:
+            first_m = spec.measures[0].name
+            order_sql = f'order by "{first_m}" desc nulls last'
+
+        num_cols = "".join(f', "_num_{f}"' for f in m_fields)
+        missing_source = (
+            f"(select record_id{num_cols} from cur_base union all select record_id{num_cols} from pri_base) r"
+        )
+        display_sql = f"""
+        with {cur_cte}, {pri_cte}, {cur_agg}, {pri_agg}, {keys_cte},
+        compared as (
+          select {', '.join(sel_parts)}
+          {from_clause}
+        )
+        select * from compared
+        {having_sql}
+        {order_sql}
+        limit %(limit)s
+        """.strip()
+        combined_sql = f"""
+        with {cur_cte}{cur_taint}, {pri_cte}{pri_taint}, {cur_agg}, {pri_agg}, {keys_cte},
+        compared as (
+          select {', '.join(sel_parts)}
+          {from_clause}
+        ),
+        final_rows as (
+          select to_json(t) as row_json, row_number() over () as _rn
+          from (
+            select * from compared
+            {having_sql}
+            {order_sql}
+            limit %(limit)s
+          ) t
+        )
+        select
+          coalesce((select json_agg(row_json order by _rn) from final_rows), '[]'::json) as rows_json,
+          coalesce(
+            (select array_agg(distinct label_id) from (
+              select label_id from cur_taint
+              union all
+              select label_id from pri_taint
+            ) u),
+            '{{}}'::int[]
+          ) as label_ids,
+          {_missing_select(missing_source)} as missing_json
+        """.strip()
+        return combined_sql, display_sql, params
+
+    base_cte, taint_cte, extra_dims = _base_cte_sql(
+        spec, params, preparsed_fields=preparsed_list, materialize=True
+    )
+    include_period = bool(extra_dims)
+    agg_ctes = _aggregate_block(spec, params, include_period=include_period, preparsed=preparsed_set)
+
+    having_sql = ""
+    if spec.having:
+        h_clauses = [_having_sql(h, params, i) for i, h in enumerate(spec.having)]
+        having_sql = "where " + " and ".join(h_clauses)
+
+    if spec.sort_by:
+        order_sql = "order by " + ", ".join(
+            f'"{s.field}" {s.direction} nulls last' for s in spec.sort_by
+        )
+    elif include_period:
+        dim_ord = "".join(f', "{g}" asc nulls last' for g in spec.group_by)
+        order_sql = f'order by "period" asc{dim_ord}'
+    else:
+        first_m = spec.measures[0].name
+        order_sql = f'order by "{first_m}" desc nulls last'
+
+    display_sql = f"""
+    with {base_cte}, {agg_ctes}
+    select * from enriched
+    {having_sql}
+    {order_sql}
+    limit %(limit)s
+    """.strip()
+    combined_sql = f"""
+    with {base_cte}{taint_cte}, {agg_ctes},
+    final_rows as (
+      select to_json(t) as row_json, row_number() over () as _rn
+      from (
+        select * from enriched
+        {having_sql}
+        {order_sql}
+        limit %(limit)s
+      ) t
+    )
+    select
+      coalesce((select json_agg(row_json order by _rn) from final_rows), '[]'::json) as rows_json,
+      coalesce((select array_agg(distinct label_id) from taint), '{{}}'::int[]) as label_ids,
+      {_missing_select("base")} as missing_json
+    """.strip()
+    return combined_sql, display_sql, params
+
+
+def _float_columns(spec: QuerySpec) -> set[str]:
+    """Output columns whose SQL expressions yield numeric/float8 (coerced to float, matching psycopg rows)."""
+    float_cols: set[str] = set()
+    for m in spec.measures:
+        if m.op not in ("count", "count_distinct"):
+            float_cols.add(m.name)
+            if spec.compare_to:
+                float_cols.add(f"{m.name}_prior")
+        if spec.compare_to:
+            float_cols.add(f"{m.name}_change")
+            float_cols.add(f"{m.name}_pct_change")
+    for r in spec.ratios:
+        float_cols.add(r.name)
+        if spec.compare_to:
+            float_cols.add(f"{r.name}_prior")
+            float_cols.add(f"{r.name}_change")
+            float_cols.add(f"{r.name}_pct_change")
+    for s_m in spec.share_of_total:
+        float_cols.add(f"{s_m}_share")
+    return float_cols
+
+
 async def execute_query(conn, spec: QuerySpec, permitted: list[int]) -> dict[str, Any]:
     """Run ``spec`` inside an already-labeled transaction with a statement timeout."""
-    data_sql, labels_sql, params = build_sql(spec, permitted)
-    await conn.execute(f"set local statement_timeout = '{STATEMENT_TIMEOUT_MS}'")
-    lbl_row = await (await conn.execute(labels_sql, params)).fetchone()
-    contributing = sorted({int(x) for x in (lbl_row["label_ids"] if lbl_row else []) if x is not None})
-    raw_rows = await (await conn.execute(data_sql, params)).fetchall()
-    missing: dict[str, int] = {}
-    if fields := measured_fields(spec):
-        found = await (await conn.execute(*missing_sql(spec, permitted))).fetchone()
-        missing = {f: found[f] for f in fields if found and found[f]}
+    combined_sql, display_sql, params = build_combined_sql(spec, permitted)
+    if hasattr(conn, "pipeline"):
+        async with conn.pipeline():
+            await conn.execute(f"set local statement_timeout = '{STATEMENT_TIMEOUT_MS}'")
+            cur = await conn.execute(combined_sql, params)
+            res_row = await cur.fetchone()
+    else:
+        await conn.execute(f"set local statement_timeout = '{STATEMENT_TIMEOUT_MS}'")
+        res_row = await (await conn.execute(combined_sql, params)).fetchone()
+
+    contributing = sorted({int(x) for x in (res_row["label_ids"] if res_row else []) if x is not None})
+    raw_rows = res_row["rows_json"] if res_row and res_row.get("rows_json") is not None else []
+    if isinstance(raw_rows, str):
+        raw_rows = json.loads(raw_rows)
+    missing_obj = res_row["missing_json"] if res_row and res_row.get("missing_json") is not None else {}
+    if isinstance(missing_obj, str):
+        missing_obj = json.loads(missing_obj)
+    fields = measured_fields(spec)
+    missing = {f: int(missing_obj[f]) for f in fields if missing_obj and missing_obj.get(f)}
+    records_count = int(missing_obj.get("records", 0)) if missing_obj else 0
+
     more = len(raw_rows) > spec.limit
-    rows = [{k: _clean_num(v) for k, v in dict(r).items()} for r in raw_rows[: spec.limit]]
+    float_cols = _float_columns(spec)
+
+    def _safe_float(val: float | Decimal) -> float:
+        try:
+            return float(val)
+        except OverflowError:
+            return -math.inf if val < 0 else math.inf
+
+    rows = [
+        {
+            k: _safe_float(v)
+            if (k in float_cols and isinstance(v, (int, float, Decimal)) and not isinstance(v, bool))
+            else _clean_num(v)
+            for k, v in dict(r).items()
+        }
+        for r in raw_rows[: spec.limit]
+    ]
     title, plain = plain_description(spec)
     if spec.series_by:
         # Said of every series: whether it applies would depend on records that aren't in the answer.
@@ -925,14 +1204,14 @@ async def execute_query(conn, spec: QuerySpec, permitted: list[int]) -> dict[str
     if more:
         plain += f" Only the first {spec.limit} rows are shown; there are more, so don't add them up or call them all."
     if missing:
-        plain += _missing_words(missing, found["records"])
+        plain += _missing_words(missing, records_count)
     cols = output_columns(spec)
     ref = query_ref(spec)
     evidence: dict[str, Any] = {
         "kind": "sql_aggregate",
         "title": title,
         "plain_query": plain,
-        "sql": data_sql,
+        "sql": display_sql,
         "columns": cols,
         "rows": rows,
         **({"truncated": True} if more else {}),

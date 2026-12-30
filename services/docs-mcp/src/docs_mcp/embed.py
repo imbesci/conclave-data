@@ -12,10 +12,33 @@ import json
 import math
 import os
 import re
-from typing import Protocol
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Protocol
 
 DIM = 256
 _WORD = re.compile(r"[a-z0-9]+")
+_BEDROCK_MAX_WORKERS = 8
+_BEDROCK_CLIENT_LOCK = threading.Lock()
+_BEDROCK_CLIENT: tuple[object, Any] | None = None
+
+
+def _bedrock_runtime_client() -> Any:
+    """Return a cached singleton boto3 bedrock-runtime client (keyed by factory identity for clean test mocking)."""
+    global _BEDROCK_CLIENT
+    import boto3
+
+    factory = boto3.client
+    cached = _BEDROCK_CLIENT
+    if cached is not None and cached[0] is factory:
+        return cached[1]
+    with _BEDROCK_CLIENT_LOCK:
+        cached = _BEDROCK_CLIENT
+        if cached is not None and cached[0] is factory:
+            return cached[1]
+        client = factory("bedrock-runtime")
+        _BEDROCK_CLIENT = (factory, client)
+        return client
 
 
 class Embedder(Protocol):
@@ -41,21 +64,38 @@ class HashingEmbedder:
 
 
 class BedrockTitanEmbedder:
-    def __init__(self, model_id: str = "amazon.titan-embed-text-v2:0") -> None:
-        import boto3
-
+    def __init__(self, model_id: str = "amazon.titan-embed-text-v2:0", *, max_workers: int = _BEDROCK_MAX_WORKERS) -> None:
         self.model_id = model_id
-        self.client = boto3.client("bedrock-runtime")
+        self.max_workers = max(1, max_workers)
+        self.client = _bedrock_runtime_client()
+
+    def _embed_one(self, text: str) -> list[float]:
+        resp = self.client.invoke_model(
+            modelId=self.model_id,
+            body=json.dumps({"inputText": text[:30000], "dimensions": DIM, "normalize": True}),
+        )
+        return json.loads(resp["body"].read())["embedding"]
 
     def embed(self, texts: list[str]) -> list[list[float]]:
-        out = []
-        for t in texts:
-            resp = self.client.invoke_model(
-                modelId=self.model_id,
-                body=json.dumps({"inputText": t[:30000], "dimensions": DIM, "normalize": True}),
-            )
-            out.append(json.loads(resp["body"].read())["embedding"])
-        return out
+        if not texts:
+            return []
+        if len(texts) == 1 or self.max_workers == 1:
+            return [self._embed_one(t) for t in texts]
+        workers = min(self.max_workers, len(texts))
+        pool = ThreadPoolExecutor(max_workers=workers)
+        futures = [pool.submit(self._embed_one, t) for t in texts]
+        idx_by_fut = {f: i for i, f in enumerate(futures)}
+        results: list[list[float] | None] = [None] * len(texts)
+        try:
+            for fut in as_completed(futures):
+                results[idx_by_fut[fut]] = fut.result()
+        except BaseException:
+            for f in futures:
+                f.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
+        return results  # type: ignore[return-value]
 
 
 def embedder() -> Embedder:
