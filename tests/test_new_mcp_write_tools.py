@@ -443,6 +443,59 @@ async def test_actions_email_attachments_teams_crm_note_and_docs_publish(stack, 
     )
     assert res_doc_implicit.is_error is True
 
+    # Pass 3 #5/#6: Promoted MCP reads bind args_digest + single-use jti inside the MCP server guard!
+    c.put(f"{s_url}/v1/tool-approvals/docs.search", json={"actor": "w_admin", "mode": "required"}).raise_for_status()
+    try:
+        chk_ds = c.post(
+            f"{s_url}/v1/tasks/check-tool-approval",
+            json={"task_id": tid_h3, "tool": "docs.search", "args": {"query": "Acme"}, "call_id": "mcp_ds_1"},
+        ).json()
+        assert chk_ds["status"] == "approval_required", chk_ds
+        c.post(f"{s_url}/v1/approvals/{chk_ds['approval_id']}/decide", json={"principal_id": "w_alice", "allow": True}).raise_for_status()
+        tok_ds = c.post(
+            f"{b_url}/v1/task-tokens",
+            json={
+                "task_id": tid_h3,
+                "tool": "docs.search",
+                "approval_id": chk_ds["approval_id"],
+                "call_id": "mcp_ds_1",
+                "args": {"query": "Acme"},
+            },
+        )
+        assert tok_ds.status_code == 200, tok_ds.text
+        bound_tok = tok_ds.json()["token"]
+        # Wrong query argument with the valid token -> MUST be refused by MCP guard!
+        res_wrong = await _call_mcp(f"{stack['docs'].url}/mcp", bound_tok, "search", {"query": "DifferentSecretQuery"})
+        assert res_wrong.is_error is True
+        # Exact approved query -> succeeds once!
+        res_right = await _call_mcp(f"{stack['docs'].url}/mcp", bound_tok, "search", {"query": "Acme"})
+        assert res_right.is_error is False
+        # Replaying the exact same promoted token -> refused (single-use jti)!
+        res_replay = await _call_mcp(f"{stack['docs'].url}/mcp", bound_tok, "search", {"query": "Acme"})
+        assert res_replay.is_error is True
+    finally:
+        c.delete(f"{s_url}/v1/tool-approvals/docs.search", params={"actor": "w_admin"}).raise_for_status()
+
+    # Pass 3 #11: Deep fail-closed attachment DLP in actions-mcp catches split-run docx, UTF-16, embedded xlsx, >10MB, and corrupt zip
+    import io
+    from actions_mcp.server import scan_attachment_bytes_dlp
+
+    buf_split = io.BytesIO()
+    with zipfile.ZipFile(buf_split, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", "<w:p><w:r><w:t>AKIAIOSFODN</w:t></w:r><w:r><w:t>N7EXAMPLE</w:t></w:r></w:p>")
+    assert scan_attachment_bytes_dlp("split.docx", buf_split.getvalue()) is not None
+    assert scan_attachment_bytes_dlp("u16.txt", "Key AKIAIOSFODNN7EXAMPLE".encode("utf-16")) is not None
+    buf_inner = io.BytesIO()
+    with zipfile.ZipFile(buf_inner, "w", compression=zipfile.ZIP_DEFLATED) as izf:
+        izf.writestr("xl/sharedStrings.xml", "<sst><si><t>AKIAIOSFODNN7EXAMPLE</t></si></sst>")
+    buf_outer = io.BytesIO()
+    with zipfile.ZipFile(buf_outer, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", "<w:p>Clean</w:p>")
+        zf.writestr("word/embeddings/sheet.xlsx", buf_inner.getvalue())
+    assert scan_attachment_bytes_dlp("nested.docx", buf_outer.getvalue()) is not None
+    assert scan_attachment_bytes_dlp("big.txt", (b"x" * 10_500_000) + b"\nAKIAIOSFODNN7EXAMPLE\n") is not None
+    assert scan_attachment_bytes_dlp("corrupt.docx", b"PK\x03\x04not-a-valid-zip") is not None
+
     # Reset in-memory crm-mock notes so subsequent tests in the same session see a clean mock store
     from crm_mock import app as crm_mock_app
 
