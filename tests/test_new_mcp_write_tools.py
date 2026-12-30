@@ -610,3 +610,22 @@ async def test_parameterized_mcp_responses_and_missing_param_hints(stack):
     err_s1_agg = json.loads(res_s1_agg.content[0].text)
     assert "sum_field" in err_s1_agg["invalid_parameters"]
     assert "exposure" in err_s1_agg["allowed_sum_fields"]
+
+    # 7. L10: docs.publish returns audience & label_groups on BOTH initial publish and idempotent replay
+    doc_args = {
+        "title": "Param Replay Memo",
+        "body": "Idempotent memo content.",
+        "label_groups": ["param_desk"],
+        "call_id": "l10_replay_1",
+    }
+    res_p1 = await _call_mcp(f"{stack['docs'].url}/mcp", mint("docs.publish"), "publish", doc_args)
+    p1 = json.loads(res_p1.content[0].text)
+    assert p1["status"] == "approval_required"
+    c.post(f"{s_url}/v1/approvals/{p1['approval_id']}/decide", json={"principal_id": "p_alice", "allow": True}).raise_for_status()
+    res_p2 = await _call_mcp(f"{stack['docs'].url}/mcp", mint("docs.publish"), "publish", doc_args)
+    p2 = json.loads(res_p2.content[0].text)
+    assert p2["ok"] is True and p2["label_groups"] == ["param_desk"] and "param_desk" in p2["audience"]
+    res_p3 = await _call_mcp(f"{stack['docs'].url}/mcp", mint("docs.publish"), "publish", doc_args)
+    p3 = json.loads(res_p3.content[0].text)
+    assert p3["ok"] is True and p3.get("idempotent") is True
+    assert p3["label_groups"] == ["param_desk"] and p3["audience"] == p2["audience"]

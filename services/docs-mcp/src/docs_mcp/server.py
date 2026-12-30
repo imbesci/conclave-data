@@ -487,15 +487,33 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             if clean_call_id
             else f"doc_{uuid.uuid4().hex[:12]}"
         )
+        def _audience_fields(all_of: list[str], any_of: list[str]) -> dict[str, Any]:
+            if all_of and any_of:
+                return {
+                    "audience": f"Groups (all): {', '.join(all_of)}; (any): {', '.join(any_of)}",
+                    "label_groups": all_of,
+                    "label_any_of": any_of,
+                }
+            if all_of:
+                return {"audience": f"Groups: {', '.join(all_of)}", "label_groups": all_of}
+            if any_of:
+                return {"audience": f"Groups (any): {', '.join(any_of)}", "label_any_of": any_of}
+            return {"audience": "Firm-wide (all employees)", "label_groups": []}
+
         if clean_call_id:
             async with await connect(write_url(), application_name=call.claims.task_id) as conn:
                 existing = await (
-                    await conn.execute("select doc_id, title, source, label_id from document where doc_id = %s", (doc_id,))
+                    await conn.execute(
+                        "select doc_id, title, source, label_id, acg_all_of, acg_any_of from document where doc_id = %s",
+                        (doc_id,),
+                    )
                 ).fetchone()
                 if existing:
                     cnt = await (
                         await conn.execute("select count(*)::int as n from chunk where doc_id = %s", (doc_id,))
                     ).fetchone()
+                    ex_all = list(existing.get("acg_all_of") or [])
+                    ex_any = list(existing.get("acg_any_of") or [])
                     return _meta_result(
                         call,
                         {
@@ -505,6 +523,7 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
                             "source": existing["source"],
                             "chunks": int((cnt or {}).get("n") or 0),
                             "label_id": existing["label_id"],
+                            **_audience_fields(ex_all, ex_any),
                             "idempotent": True,
                         },
                         label_ids=[int(existing["label_id"])],
@@ -571,8 +590,7 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
                 "source": clean_source,
                 "chunks": len(chunks),
                 "label_id": lid,
-                "audience": audience_label,
-                "label_groups": doc_all_of,
+                **_audience_fields(doc_all_of, doc_any_of),
             },
             label_ids=[lid],
             approval_id=gate.get("approval_id"),
