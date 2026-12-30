@@ -221,11 +221,6 @@ def create_note(body: NoteCreateIn) -> dict:
     if not acl and not groups:
         raise HTTPException(400, "either acl or groups must be provided")
     idem = (body.idempotency_key or "").strip()
-    if idem:
-        with _NOTES_LOCK:
-            for existing in _CREATED_NOTES:
-                if existing.get("_idempotency_key") == idem:
-                    return {k: v for k, v in existing.items() if k != "_idempotency_key"}
     note = {
         "id": f"crm_{uuid.uuid4().hex[:12]}",
         "client": body.client.strip(),
@@ -238,7 +233,12 @@ def create_note(body: NoteCreateIn) -> dict:
         **({"author": body.author.strip()} if body.author else {}),
         **({"_idempotency_key": idem} if idem else {}),
     }
+    # L-4: Check idempotency and append atomically under a single lock so concurrent retries never duplicate.
     with _NOTES_LOCK:
+        if idem:
+            for existing in _CREATED_NOTES:
+                if existing.get("_idempotency_key") == idem:
+                    return {k: v for k, v in existing.items() if k != "_idempotency_key"}
         _CREATED_NOTES.append(note)
     return {k: v for k, v in note.items() if k != "_idempotency_key"}
 

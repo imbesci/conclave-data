@@ -322,13 +322,14 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
 
     @server.tool(
         name="publish",
-        description="Publish a research note or credit memo into the firm's searchable document library with explicit ACG label groups. Requires human approval by default; enforces DLP and IFC scoping.",
+        description="Publish a research note or credit memo into the firm's searchable document library with explicit ACG label_groups (or audience='firm_wide' when explicitly publishing unlabelled firm-wide content). Requires human approval by default; enforces DLP and IFC scoping.",
     )
     async def publish(
         title: str,
         body: str,
         source: str = "conclave",
         label_groups: list[str] | None = None,
+        audience: str = "",
         call_id: str | None = None,
     ) -> CallToolResult:
         try:
@@ -338,9 +339,12 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
         clean_title = (title or "").strip()[:240]
         clean_body = (body or "").strip()
         clean_source = (source or "conclave").strip()[:120] or "conclave"
+        clean_audience = (audience or "").strip().lower()
         clean_call_id = (call_id or "").strip()[:200] or None
         if not clean_title or not clean_body:
             return text_result("title and body are required", is_error=True)
+        if clean_audience and clean_audience != "firm_wide":
+            return text_result("audience may only be 'firm_wide' (or omit and specify label_groups)", is_error=True)
 
         rt_cfg = await core.runtime_config(max_age=2.0)
         dlp_err = _scan_publish_dlp(f"{clean_title}\n{clean_body}", str(rt_cfg.get("export_deny_regex") or ""))
@@ -348,8 +352,10 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             return _meta_result(call, {"status": "declined", "reason": dlp_err}, status="declined", is_error=True)
 
         clean_groups = sorted({g.strip() for g in (label_groups or []) if isinstance(g, str) and g.strip()})
+        if clean_groups and clean_audience == "firm_wide":
+            return text_result("pass either label_groups or audience='firm_wide', not both", is_error=True)
 
-        async def _resolve_and_verify_label() -> tuple[int, list[str], list[str]] | CallToolResult:
+        async def _resolve_and_verify_label() -> tuple[int, list[str], list[str], str] | CallToolResult:
             label_info = await core.label_set_info(call.claims.task_id)
             task_labels = sorted({int(x) for x in (label_info.get("label_ids") or [])})
             if clean_groups:
@@ -372,8 +378,8 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
                             status="declined",
                             is_error=True,
                         )
-                return lid, clean_groups, []
-            if len(task_labels) == 1:
+                return lid, clean_groups, [], f"Groups: {', '.join(clean_groups)}"
+            if len(task_labels) == 1 and clean_audience != "firm_wide":
                 lid = task_labels[0]
                 lbl = await core.get_label(lid)
                 if lbl.get("none_of"):
@@ -383,10 +389,33 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
                         status="declined",
                         is_error=True,
                     )
-                return lid, list(lbl.get("all_of") or []), list(lbl.get("any_of") or [])
-            if not task_labels:
+                all_of = list(lbl.get("all_of") or [])
+                any_of = list(lbl.get("any_of") or [])
+                if all_of or any_of:
+                    aud_desc = (
+                        f"Groups (all): {', '.join(all_of)}"
+                        if all_of
+                        else f"Groups (any): {', '.join(any_of)}"
+                    )
+                    return lid, all_of, any_of, aud_desc
+            # M-5: Never silently publish firm-wide without an explicit audience='firm_wide' confirmation.
+            if clean_audience == "firm_wide":
+                if task_labels:
+                    target_reads = await core.permitted_for_declared([[]])
+                    if not set(task_labels) <= target_reads:
+                        return _meta_result(
+                            call,
+                            {"status": "declined", "reason": "restricted task data cannot be published firm-wide"},
+                            status="declined",
+                            is_error=True,
+                        )
                 lid = await core.intern_label(all_of=[])
-                return lid, [], []
+                return lid, [], [], "Firm-wide (all employees)"
+            if not task_labels or len(task_labels) == 1:
+                return text_result(
+                    "specify explicit label_groups (or audience='firm_wide' to publish to everyone in the firm)",
+                    is_error=True,
+                )
             return text_result(
                 "task has multiple distinct source labels; pass explicit label_groups at least as restrictive as every source label",
                 is_error=True,
@@ -395,7 +424,7 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
         resolved = await _resolve_and_verify_label()
         if isinstance(resolved, CallToolResult):
             return resolved
-        lid, doc_all_of, doc_any_of = resolved
+        lid, doc_all_of, doc_any_of, audience_label = resolved
 
         # M1: Deterministic idempotent doc_id when call_id is provided.
         doc_id = (
@@ -431,12 +460,13 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             "body": clean_body,
             "source": clean_source,
             **({"label_groups": clean_groups} if clean_groups else {}),
+            **({"audience": clean_audience} if clean_audience else {}),
         }
         gate = await core.check_tool_approval(call.claims.task_id, f"{SERVER}.publish", gate_args, call_id=clean_call_id)
         if gate.get("status") == "approval_required":
             return _meta_result(
                 call,
-                {"status": "approval_required", "approval_id": gate.get("approval_id"), "approver": gate.get("approver")},
+                {"status": "approval_required", "approval_id": gate.get("approval_id"), "approver": gate.get("approver"), "audience": audience_label},
                 status="approval_required",
                 approval_id=gate.get("approval_id"),
             )
@@ -453,7 +483,7 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
         rechecked = await _resolve_and_verify_label()
         if isinstance(rechecked, CallToolResult):
             return rechecked
-        lid, doc_all_of, doc_any_of = rechecked
+        lid, doc_all_of, doc_any_of, audience_label = rechecked
 
         chunks = _chunk_text(clean_body)
         vecs = await asyncio.to_thread(emb.embed, chunks)

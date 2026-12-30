@@ -315,12 +315,22 @@ def _reverify_send_allowed(row: dict, cfg: dict) -> str | None:
     if is_teams_binding:
         if not session_url or not row.get("space_id"):
             return "blocked: cannot verify Teams channel binding without session service"
+        row_lids = sorted({int(x) for x in (row.get("label_ids") or [])})
+        br_params: dict[str, str] = {"provider": "teams"}
+        if row_lids:
+            br_params["label_ids"] = ",".join(str(x) for x in row_lids)
         br = _http_get(
             f"{session_url}/v1/spaces/{row['space_id']}/channel-bindings/{payload['binding_id']}",
             headers=headers,
-            params={"provider": "teams"},
+            params=br_params,
             timeout=5,
         )
+        if br.status_code == 403:
+            try:
+                detail = br.json().get("detail") or "Teams channel bridge egress denied"
+            except Exception:
+                detail = "Teams channel bridge egress denied"
+            return f"blocked: {detail}"
         if br.status_code != 200:
             return "blocked: Teams channel binding is no longer valid or enabled for this room"
 
@@ -483,6 +493,9 @@ def _send_ses(row: dict) -> None:
             "CONCLAVE_EMAIL_DOMAIN and CONCLAVE_EMAIL_FROM must be configured to real domains for SES relay mode"
         )
     p = row["payload"]
+    subject_str = str(p.get("subject") or "")
+    if "\r" in subject_str or "\n" in subject_str:
+        raise NotAccepted("email subject cannot contain newline characters")
     to_addrs = [f"{u}@{domain}" for u in p["to"]]
     client = _ses_client()
     # H7: When attachments are present, build a raw MIME email with the SHA-256-verified bytes.
@@ -490,18 +503,22 @@ def _send_ses(row: dict) -> None:
         verified = row.get("_verified_attachments")
         if not verified or len(verified) != len(p["attachments"]):
             raise NotAccepted("approved attachment bytes could not be verified before sending")
-        msg = EmailMessage()
-        msg["From"] = sender
-        msg["To"] = ", ".join(to_addrs)
-        msg["Subject"] = str(p["subject"])
-        msg.set_content(str(p["body"]))
-        for att in verified:
-            ctype, _ = mimetypes.guess_type(att["name"])
-            maintype, _, subtype = (ctype or "application/octet-stream").partition("/")
-            msg.add_attachment(att["bytes"], maintype=maintype, subtype=subtype or "octet-stream", filename=att["name"])
-        content: dict[str, Any] = {"Raw": {"Data": msg.as_bytes()}}
+        try:
+            msg = EmailMessage()
+            msg["From"] = sender
+            msg["To"] = ", ".join(to_addrs)
+            msg["Subject"] = subject_str
+            msg.set_content(str(p["body"]))
+            for att in verified:
+                ctype, _ = mimetypes.guess_type(att["name"])
+                maintype, _, subtype = (ctype or "application/octet-stream").partition("/")
+                msg.add_attachment(att["bytes"], maintype=maintype, subtype=subtype or "octet-stream", filename=att["name"])
+            raw_bytes = msg.as_bytes()
+        except ValueError as exc:
+            raise NotAccepted(f"invalid email header or MIME payload: {exc}") from exc
+        content: dict[str, Any] = {"Raw": {"Data": raw_bytes}}
     else:
-        content = {"Simple": {"Subject": {"Data": p["subject"]}, "Body": {"Text": {"Data": p["body"]}}}}
+        content = {"Simple": {"Subject": {"Data": subject_str}, "Body": {"Text": {"Data": p["body"]}}}}
     try:
         client.send_email(
             FromEmailAddress=sender,
@@ -517,21 +534,35 @@ def _send_ses(row: dict) -> None:
 
 
 def _send_teams_production(row: dict) -> None:
-    """H8: Fail closed in production when no real Teams outbound delivery service is configured."""
+    """H8 + L-2: Fail closed in production unless an outbound Teams webhook URL and dedicated bearer token are set.
+
+    Never sends internal cluster service credentials to CONCLAVE_TEAMS_OUTBOUND_URL, and classifies post-send
+    timeouts/read errors as MaybeSent so the relay never sends duplicates.
+    """
     outbound_url = os.environ.get("CONCLAVE_TEAMS_OUTBOUND_URL", "").strip()
-    if not outbound_url:
-        raise NotAccepted("Teams outbound delivery is not configured in production (CONCLAVE_TEAMS_OUTBOUND_URL unset)")
-    resp = _http_post(
-        outbound_url,
-        headers=_relay_headers(),
-        json={
-            "outbox_id": row["outbox_id"],
-            "space_id": row.get("space_id"),
-            "requested_by": row.get("requested_by"),
-            **row["payload"],
-        },
-        timeout=15,
-    )
+    outbound_token = os.environ.get("CONCLAVE_TEAMS_OUTBOUND_TOKEN", "").strip()
+    if not outbound_url or not outbound_token:
+        raise NotAccepted(
+            "Teams outbound delivery is not configured in production (CONCLAVE_TEAMS_OUTBOUND_URL and CONCLAVE_TEAMS_OUTBOUND_TOKEN required)"
+        )
+    try:
+        resp = _http_post(
+            outbound_url,
+            headers={
+                "Authorization": f"Bearer {outbound_token}",
+                "Content-Type": "application/json",
+                "Idempotency-Key": str(row["outbox_id"]),
+            },
+            json={
+                "outbox_id": row["outbox_id"],
+                "space_id": row.get("space_id"),
+                "requested_by": row.get("requested_by"),
+                **row["payload"],
+            },
+            timeout=15,
+        )
+    except (httpx.TimeoutException, httpx.ReadError, httpx.RemoteProtocolError) as exc:
+        raise MaybeSent(str(exc)) from exc
     if 400 <= resp.status_code < 500:
         raise NotAccepted(f"Teams outbound endpoint refused delivery ({resp.status_code}): {resp.text[:200]}")
     resp.raise_for_status()

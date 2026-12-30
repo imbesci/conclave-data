@@ -13,10 +13,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import io
 import json
 import os
 import re
 import uuid
+import zipfile
+import zlib
 from pathlib import Path
 
 from conclave_contracts import CONCLAVE_META_KEY, ToolResultMeta
@@ -104,16 +107,77 @@ def load_artifact_bytes(art: dict) -> bytes:
     raise ValueError("attachment bytes are not available for outbound delivery")
 
 
+_XML_TAG_RE = re.compile(r"<[^>]+>")
+_PDF_STREAM_RE = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.DOTALL)
+_MAX_SCAN_TEXT_BYTES = 10 * 1024 * 1024
+_MAX_ZIP_DECOMPRESSED_BYTES = 20 * 1024 * 1024
+
+
+def _extract_attachment_text(name: str, data: bytes) -> str:
+    """Extract scannable text from plain text, ZIP-based Office docs (docx/xlsx/pptx), and PDFs (M-7)."""
+    lower = name.lower()
+    parts: list[str] = []
+    if data.startswith(b"PK\x03\x04") or lower.endswith((".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".zip")):
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                total = 0
+                for info in zf.infolist():
+                    if info.is_dir() or total >= _MAX_ZIP_DECOMPRESSED_BYTES:
+                        continue
+                    fn = info.filename.lower()
+                    if not fn.endswith((".xml", ".txt", ".csv", ".json", ".md", ".html", ".htm", ".rels")):
+                        continue
+                    chunk = zf.read(info)[: max(0, _MAX_ZIP_DECOMPRESSED_BYTES - total)]
+                    total += len(chunk)
+                    txt = chunk.decode("utf-8", errors="ignore")
+                    if fn.endswith((".xml", ".html", ".htm", ".rels")):
+                        txt = _XML_TAG_RE.sub(" ", txt)
+                    if txt.strip():
+                        parts.append(txt)
+        except Exception:
+            pass
+    if data.startswith(b"%PDF-") or lower.endswith(".pdf"):
+        extracted_pdf = False
+        try:
+            from pypdf import PdfReader  # type: ignore[import-not-found]
+
+            reader = PdfReader(io.BytesIO(data))
+            pdf_chunks = [page.extract_text() or "" for page in reader.pages[:500]]
+            pdf_text = "\n".join(c for c in pdf_chunks if c)
+            if pdf_text.strip():
+                parts.append(pdf_text)
+                extracted_pdf = True
+        except Exception:
+            pass
+        if not extracted_pdf:
+            inflated_total = 0
+            for m in _PDF_STREAM_RE.finditer(data):
+                if inflated_total >= _MAX_SCAN_TEXT_BYTES:
+                    break
+                raw_stream = m.group(1)
+                try:
+                    decomp = zlib.decompress(raw_stream)
+                except Exception:
+                    decomp = raw_stream
+                inflated_total += len(decomp)
+                txt = decomp.decode("latin-1", errors="ignore")
+                if txt.strip():
+                    parts.append(txt)
+    if parts:
+        return "\n".join(parts)[:_MAX_SCAN_TEXT_BYTES]
+    sample = data[:_MAX_SCAN_TEXT_BYTES]
+    try:
+        return sample.decode("utf-8")
+    except UnicodeDecodeError:
+        return sample.decode("utf-8", errors="ignore")
+
+
 def scan_attachment_bytes_dlp(name: str, data: bytes, deny_regex: str = "") -> str | None:
-    """DLP-scan attachment name and UTF-8 decodable text content (H7)."""
+    """DLP-scan attachment name and full extracted text (plain text, docx/xlsx/pptx XML, and PDF streams — H7/M-7)."""
     err = scan_outbound_dlp(name, deny_regex)
     if err:
         return err
-    sample = data[:512_000]
-    try:
-        decoded = sample.decode("utf-8")
-    except UnicodeDecodeError:
-        decoded = sample.decode("utf-8", errors="ignore")
+    decoded = _extract_attachment_text(name, data)
     if decoded:
         return scan_outbound_dlp(decoded, deny_regex)
     return None
@@ -207,6 +271,25 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
         if apr["status"] != "approved":
             return _result(call, json.dumps({"status": "declined", "approval_id": apr["approval_id"]}),
                            status="declined", approval_id=apr["approval_id"], is_error=True)
+        # H-3: Verify every attached artifact's live SHA-256 matches the hashes locked on the approved row.
+        if kind == "email" and isinstance(summary.get("attachments"), list) and summary["attachments"]:
+            apr_summary = apr.get("summary") if isinstance(apr.get("summary"), dict) else {}
+            approved_hashes = {
+                str(a.get("artifact_id")): str(a.get("sha256") or "")
+                for a in (apr_summary.get("attachments") or [])
+                if isinstance(a, dict)
+            }
+            for item in summary["attachments"]:
+                aid = str(item.get("artifact_id") or "")
+                live_sha = str(item.get("sha256") or "")
+                if not live_sha or approved_hashes.get(aid) != live_sha:
+                    return _result(
+                        call,
+                        json.dumps({"status": "declined", "reason": f"attachment {aid} was not bound or changed after approval"}),
+                        status="declined",
+                        approval_id=apr["approval_id"],
+                        is_error=True,
+                    )
         from conclave_telemetry import current_trace_headers, current_trace_id
 
         trace_hdrs = current_trace_headers()
@@ -246,6 +329,8 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
         to = sorted(set(to))
         if not to:
             return text_result("no recipients", is_error=True)
+        if "\r" in subject or "\n" in subject:
+            return text_result("email subject cannot contain newline characters", is_error=True)
         rt_cfg = await core.runtime_config(max_age=2.0)
         deny_re = str(rt_cfg.get("export_deny_regex") or "")
         clean_attachments = sorted({a.strip() for a in (attachments or []) if isinstance(a, str) and a.strip()})
@@ -298,11 +383,22 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
             return text_result("pass either target (principal_id) or binding_id", is_error=True)
 
         if clean_binding:
-            binding = await core.verify_channel_binding(call.claims.space, clean_binding, provider="teams")
+            label_info_pre = await core.label_set_info(call.claims.task_id)
+            pre_labels = sorted({int(x) for x in (label_info_pre.get("label_ids") or [])})
+            binding = await core.verify_channel_binding(
+                call.claims.space, clean_binding, provider="teams", label_ids=pre_labels
+            )
             if not binding:
                 return _result(
                     call,
                     "unknown or disabled Teams channel binding for this room",
+                    status="declined",
+                    is_error=True,
+                )
+            if binding.get("blocked"):
+                return _result(
+                    call,
+                    str(binding["blocked"]),
                     status="declined",
                     is_error=True,
                 )

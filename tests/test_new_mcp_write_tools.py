@@ -364,3 +364,87 @@ async def test_actions_email_attachments_teams_crm_note_and_docs_publish(stack, 
 
     with pytest.raises(NotAccepted):
         _send_teams_production({"outbox_id": "out_test", "payload": {"target": "w_alice", "message": "Hi"}})
+
+    # H-3: Normal harness flow (check-tool-approval BEFORE actions.email_send) binds attachment SHA-256 on card & sends cleanly!
+    task_h3 = c.post(f"{s_url}/v1/tasks", json={"space_id": space_id, "requested_by": "w_alice", "agent_role": "mcp_write_tester"}).json()
+    tid_h3 = task_h3["task_id"]
+    p_h3 = tmp_path / "memo_h3.txt"
+    p_h3.write_text("Quarterly summary for Bob.", encoding="utf-8")
+    art_h3 = c.post(
+        f"{s_url}/v1/artifacts",
+        json={
+            "space_id": space_id,
+            "epoch": 1,
+            "task_id": tid_h3,
+            "label_ids": [],
+            "uri": f"file://{p_h3}",
+            "title": "Quarterly Summary",
+            "name": "memo_h3.txt",
+            "kind": "markdown",
+            "render_mode": "markdown",
+            "size_bytes": len(p_h3.read_bytes()),
+        },
+    ).json()
+    h3_args = {"to": ["w_bob"], "subject": "Harness Attached Email", "body": "Please see attached.", "attachments": [art_h3["artifact_id"]]}
+    chk_h3 = c.post(f"{s_url}/v1/tasks/check-tool-approval", json={"task_id": tid_h3, "tool": "actions.email_send", "args": h3_args}).json()
+    assert chk_h3["status"] == "approval_required", chk_h3
+    apr_h3_row = c.get(f"{s_url}/v1/approvals/{chk_h3['approval_id']}").json()
+    assert apr_h3_row["summary"]["attachments"][0]["sha256"]
+    c.post(f"{s_url}/v1/approvals/{chk_h3['approval_id']}/decide", json={"principal_id": "w_alice", "allow": True}).raise_for_status()
+    tok_h3 = c.post(f"{b_url}/v1/task-tokens", json={"task_id": tid_h3, "tool": "actions.email_send"}).json()["token"]
+    res_h3_send = await _call_mcp(f"{stack['actions'].url}/mcp", tok_h3, "email_send", h3_args)
+    assert json.loads(res_h3_send.content[0].text)["status"] == "queued"
+    assert relay_once() == 1
+
+    # M-7: Secret hidden inside a compressed .docx ZIP XML attachment is blocked by DLP!
+    import zipfile
+
+    p_docx = tmp_path / "secret.docx"
+    with zipfile.ZipFile(p_docx, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", "<w:document><w:p>Token AKIAIOSFODNN7EXAMPLE inside docx</w:p></w:document>")
+    art_docx = c.post(
+        f"{s_url}/v1/artifacts",
+        json={
+            "space_id": space_id,
+            "epoch": 1,
+            "task_id": tid_h3,
+            "label_ids": [],
+            "uri": f"file://{p_docx}",
+            "title": "Hidden Secret Docx",
+            "name": "secret.docx",
+            "kind": "docx",
+            "render_mode": "office",
+            "size_bytes": len(p_docx.read_bytes()),
+        },
+    ).json()
+    res_docx_dlp = await _call_mcp(
+        f"{stack['actions'].url}/mcp",
+        c.post(f"{b_url}/v1/task-tokens", json={"task_id": tid_h3, "tool": "actions.email_send"}).json()["token"],
+        "email_send",
+        {"to": ["w_bob"], "subject": "Clean", "body": "Clean", "attachments": [art_docx["artifact_id"]]},
+    )
+    assert res_docx_dlp.is_error is True
+
+    # L-3: Email subject with newline is rejected upfront
+    res_nl = await _call_mcp(
+        f"{stack['actions'].url}/mcp",
+        c.post(f"{b_url}/v1/task-tokens", json={"task_id": tid_h3, "tool": "actions.email_send"}).json()["token"],
+        "email_send",
+        {"to": ["w_bob"], "subject": "Bad\nHeader", "body": "Hi"},
+    )
+    assert res_nl.is_error is True
+
+    # M-5: docs.publish refuses implicit firm-wide publishing when no label_groups or audience='firm_wide' is passed
+    res_doc_implicit = await _call_mcp(
+        f"{stack['docs'].url}/mcp",
+        c.post(f"{b_url}/v1/task-tokens", json={"task_id": tid_h3, "tool": "docs.publish"}).json()["token"],
+        "publish",
+        {"title": "Implicit Wide", "body": "Should require explicit audience"},
+    )
+    assert res_doc_implicit.is_error is True
+
+    # Reset in-memory crm-mock notes so subsequent tests in the same session see a clean mock store
+    from crm_mock import app as crm_mock_app
+
+    with crm_mock_app._NOTES_LOCK:
+        crm_mock_app._CREATED_NOTES.clear()
