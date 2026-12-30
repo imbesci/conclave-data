@@ -22,7 +22,6 @@ import argparse
 import asyncio
 import atexit
 import contextlib
-from email.message import EmailMessage
 import hashlib
 import json
 import logging
@@ -33,6 +32,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import UTC, datetime, timedelta
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -328,7 +328,7 @@ def _reverify_send_allowed(row: dict, cfg: dict) -> str | None:
         if br.status_code == 403:
             try:
                 detail = br.json().get("detail") or "Teams channel bridge egress denied"
-            except Exception:
+            except (ValueError, AttributeError):  # not JSON, or not an object
                 detail = "Teams channel bridge egress denied"
             return f"blocked: {detail}"
         if br.status_code != 200:
@@ -362,7 +362,7 @@ def _reverify_send_allowed(row: dict, cfg: dict) -> str | None:
             art = art_r.json()
             try:
                 att_bytes = load_artifact_bytes(art)
-            except Exception:
+            except Exception:  # noqa: BLE001 - from a disk or a bucket: not sent, whatever went wrong
                 return f"blocked: attachment {aid} bytes are unavailable"
             actual_sha = hashlib.sha256(att_bytes).hexdigest()
             expected_sha = approved_digests.get(str(aid))

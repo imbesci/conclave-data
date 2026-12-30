@@ -36,6 +36,9 @@ what everyone in the space may see.
    recipient), then asks the requester for approval keyed by a digest of the exact arguments. The first
    call returns `approval_required`; the same call after approval is queued in the outbox once. A refusal
    never says which data blocked it.
+   Every attachment is read in full first (`conclave_contracts.attachment_text`): by core before anyone is asked, and
+   again just before sending. A file that can't be read, such as a damaged or password-protected one, isn't sent, and
+   the answer says why.
 8. The relay sends each queued email once. Each has its own Temporal workflow (`conclave-email-<outbox id>`), so one
    that is stuck holds up no other; the outbox row stays the record, and Temporal gets the row's id, never the email.
    A stopped or lost workflow is started again within a minute. While the mail service is down it keeps trying for 24 hours

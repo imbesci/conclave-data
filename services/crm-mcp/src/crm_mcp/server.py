@@ -695,8 +695,8 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
             await core.emit_events([
                 {"server": SERVER, "kind": "created", "source_id": created["id"], "label_ids": [lid]}
             ])
-        except Exception:
-            pass
+        except Exception:  # the note is saved; only what waits on "a note was added" misses this one
+            log.warning("a new note was saved but not announced", exc_info=True)
         return _meta_result(
             call,
             {"ok": True, "note_id": created["id"], "client": created["client"], "title": created["title"], "date": created.get("date")},

@@ -13,16 +13,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-import io
 import json
 import os
 import re
 import uuid
-import zipfile
-import zlib
 from pathlib import Path
 
 from conclave_contracts import CONCLAVE_META_KEY, ToolResultMeta
+from conclave_contracts.attachment_text import Unreadable, attachment_texts
 from conclave_mcp_kit import CoreClient, Guard, build_server, refused, serve, text_result
 from conclave_mcp_kit.stores import connect, connect_sync
 from mcp.types import CallToolResult, TextContent
@@ -107,168 +105,13 @@ def load_artifact_bytes(art: dict) -> bytes:
     raise ValueError("attachment bytes are not available for outbound delivery")
 
 
-_XML_TAG_RE = re.compile(r"<[^>]+>")
-_PDF_STREAM_RE = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.DOTALL)
-_MAX_SCAN_RAW_BYTES = 25 * 1024 * 1024
-_MAX_ZIP_DECOMPRESSED_BYTES = 50 * 1024 * 1024
-_MAX_ZIP_ENTRIES = 2000
-_MAX_ZIP_DEPTH = 4
-_SCAN_CHUNK_CHARS = 1_000_000
-_SCAN_OVERLAP_CHARS = 8_192
-
-
-def _scan_text_chunked_dlp(text: str, deny_regex: str) -> str | None:
-    if not text:
-        return None
-    if len(text) <= _SCAN_CHUNK_CHARS:
-        return scan_outbound_dlp(text, deny_regex)
-    step = _SCAN_CHUNK_CHARS - _SCAN_OVERLAP_CHARS
-    for pos in range(0, len(text), step):
-        hit = scan_outbound_dlp(text[pos : pos + _SCAN_CHUNK_CHARS], deny_regex)
-        if hit:
-            return hit
-        if pos + _SCAN_CHUNK_CHARS >= len(text):
-            break
-    return None
-
-
-def _decode_attachment_text_variants(raw: bytes) -> list[str]:
-    variants: list[str] = []
-    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
-        variants.append(raw.decode("utf-32", errors="ignore"))
-    elif raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        variants.append(raw.decode("utf-16", errors="ignore"))
-    else:
-        sample = raw[:4096]
-        if sample and len(sample) >= 4:
-            odd_zeros = sum(1 for i in range(1, len(sample), 2) if sample[i] == 0)
-            even_zeros = sum(1 for i in range(0, len(sample), 2) if sample[i] == 0)
-            half = len(sample) // 2
-            if odd_zeros > half * 0.4 and even_zeros < half * 0.1:
-                variants.append(raw.decode("utf-16-le", errors="ignore"))
-            elif even_zeros > half * 0.4 and odd_zeros < half * 0.1:
-                variants.append(raw.decode("utf-16-be", errors="ignore"))
-        variants.append(raw.decode("utf-8", errors="ignore"))
-        if b"\x00" in raw:
-            variants.append(raw.replace(b"\x00", b"").decode("utf-8", errors="ignore"))
-    return [v for v in variants if v]
-
-
-def _scan_attachment_bytes_deep(
-    name: str,
-    data: bytes,
-    deny_regex: str,
-    *,
-    depth: int,
-    budget: list[int],
-    entries: list[int],
-) -> str | None:
-    import html as _html
-
-    if len(data) > _MAX_SCAN_RAW_BYTES:
-        return f"attachment exceeds maximum DLP scan size ({_MAX_SCAN_RAW_BYTES // (1024 * 1024)} MB)"
-    lower = name.lower()
-    is_zip = data.startswith(b"PK\x03\x04") or lower.endswith(
-        (".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".zip")
-    )
-    is_pdf = data.startswith(b"%PDF-") or lower.endswith(".pdf")
-    if is_zip:
-        if depth > _MAX_ZIP_DEPTH:
-            return "nested archive depth exceeds DLP scan limit"
-        try:
-            with zipfile.ZipFile(io.BytesIO(data)) as zf:
-                for info in zf.infolist():
-                    if info.is_dir():
-                        continue
-                    entries[0] += 1
-                    if entries[0] > _MAX_ZIP_ENTRIES:
-                        return "archive entry count exceeds DLP scan limit"
-                    if info.flag_bits & 0x1:
-                        return "encrypted archive entries cannot be DLP-scanned"
-                    if info.file_size > _MAX_ZIP_DECOMPRESSED_BYTES - budget[0]:
-                        return "decompressed archive exceeds DLP scan size limit"
-                    chunk = zf.read(info)
-                    budget[0] += len(chunk)
-                    if budget[0] > _MAX_ZIP_DECOMPRESSED_BYTES:
-                        return "decompressed archive exceeds DLP scan size limit"
-                    fn = info.filename.lower()
-                    if chunk.startswith((b"PK\x03\x04", b"%PDF-")) or fn.endswith(
-                        (".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".zip", ".pdf")
-                    ):
-                        hit = _scan_attachment_bytes_deep(
-                            info.filename, chunk, deny_regex, depth=depth + 1, budget=budget, entries=entries
-                        )
-                        if hit:
-                            return hit
-                    elif fn.endswith((".xml", ".html", ".htm", ".rels")):
-                        for ztxt in _decode_attachment_text_variants(chunk):
-                            spaced = _html.unescape(_XML_TAG_RE.sub(" ", ztxt))
-                            hit = _scan_text_chunked_dlp(spaced, deny_regex)
-                            if hit:
-                                return hit
-                            joined = _html.unescape(_XML_TAG_RE.sub("", ztxt))
-                            hit = _scan_text_chunked_dlp(joined, deny_regex)
-                            if hit:
-                                return hit
-                    else:
-                        for ztxt in _decode_attachment_text_variants(chunk):
-                            hit = _scan_text_chunked_dlp(ztxt, deny_regex)
-                            if hit:
-                                return hit
-        except zipfile.BadZipFile:
-            return "corrupted or unreadable archive cannot be DLP-scanned"
-        except RuntimeError:
-            return "encrypted or unreadable archive cannot be DLP-scanned"
-        return None
-    if is_pdf:
-        pdf_ok = False
-        try:
-            from pypdf import PdfReader  # type: ignore[import-not-found]
-
-            reader = PdfReader(io.BytesIO(data))
-            if reader.is_encrypted:
-                return "encrypted PDF cannot be DLP-scanned"
-            if len(reader.pages) > 500:
-                return "PDF page count exceeds DLP scan limit (500 pages)"
-            for page in reader.pages:
-                pt = page.extract_text() or ""
-                if pt:
-                    hit = _scan_text_chunked_dlp(pt, deny_regex)
-                    if hit:
-                        return hit
-            pdf_ok = True
-        except Exception:
-            pdf_ok = False
-        inflated_total = 0
-        for m in _PDF_STREAM_RE.finditer(data):
-            raw_stream = m.group(1)
-            try:
-                decomp = zlib.decompress(raw_stream)
-            except Exception:
-                decomp = raw_stream
-            inflated_total += len(decomp)
-            if inflated_total > _MAX_ZIP_DECOMPRESSED_BYTES:
-                return "decompressed PDF streams exceed DLP scan limit"
-            for stxt in _decode_attachment_text_variants(decomp):
-                hit = _scan_text_chunked_dlp(stxt, deny_regex)
-                if hit:
-                    return hit
-        if not pdf_ok and inflated_total == 0:
-            return "unreadable PDF cannot be DLP-scanned"
-        return None
-    for txt in _decode_attachment_text_variants(data):
-        hit = _scan_text_chunked_dlp(txt, deny_regex)
-        if hit:
-            return hit
-    return None
-
-
 def scan_attachment_bytes_dlp(name: str, data: bytes, deny_regex: str = "") -> str | None:
-    """Deep fail-closed DLP scan for attachment name and full contents (plain/UTF-16, split-run XML, nested Office/ZIP, PDF — H7/M-7/Pass3-#11)."""
-    err = scan_outbound_dlp(name, deny_regex)
-    if err:
-        return err
-    return _scan_attachment_bytes_deep(name, data, deny_regex, depth=0, budget=[0], entries=[0])
+    """Check an attachment's name and everything it says. A file that can't be read in full is not sent (H7/M-7)."""
+    try:
+        texts = [name, *attachment_texts(name, data)]
+    except Unreadable as exc:
+        return f"outbound content blocked by DLP: {name} can't be checked for sensitive content, because {exc}"
+    return next((hit for text in texts if (hit := scan_outbound_dlp(text, deny_regex))), None)
 
 
 def _result(call, text: str, *, status: str = "ok", approval_id: str | None = None, label_ids: list[int] | None = None,
@@ -428,7 +271,7 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
             try:
                 art = await core.artifact(aid, task_id=call.claims.task_id)
                 att_bytes = await asyncio.to_thread(load_artifact_bytes, art)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - from core, a disk or a bucket: said, and nothing is sent
                 return text_result(f"cannot attach artifact {aid}: {exc}", is_error=True)
             att_name = str(art.get("title") or art.get("name") or aid)
             # H7: DLP-scan attachment content and bind SHA-256 of the approved bytes into the approval summary.

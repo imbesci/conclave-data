@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 
 import httpx
-import pytest
 from crm_mcp import server as crm_server
 from crm_mcp.server import CrmClient
+
 from tests.test_data_plane import body, call, text
 
 

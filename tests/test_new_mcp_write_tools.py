@@ -5,8 +5,6 @@ actions.teams_send, crm.create_note, and docs.publish (including Temporal approv
 from __future__ import annotations
 
 import json
-import os
-from pathlib import Path
 
 import httpx
 import httpx2
@@ -478,6 +476,7 @@ async def test_actions_email_attachments_teams_crm_note_and_docs_publish(stack, 
 
     # Pass 3 #11: Deep fail-closed attachment DLP in actions-mcp catches split-run docx, UTF-16, embedded xlsx, >10MB, and corrupt zip
     import io
+
     from actions_mcp.server import scan_attachment_bytes_dlp
 
     buf_split = io.BytesIO()
