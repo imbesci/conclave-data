@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
+import re
+import uuid
 from collections import defaultdict
 from typing import Any
 
+from conclave_contracts import CONCLAVE_META_KEY, ToolResultMeta
 from conclave_mcp_kit import (
     ArtifactStore,
     CoreClient,
@@ -19,17 +23,88 @@ from conclave_mcp_kit import (
     serve,
     text_result,
 )
-from conclave_mcp_kit.stores import connect_sync
-from mcp.types import CallToolResult
+from conclave_mcp_kit.stores import connect, connect_sync
+from mcp.types import CallToolResult, TextContent
 
 from .embed import embedder, to_pgvector
 
 SERVER = "docs"
 _vector_version: tuple[int, ...] | None = None
+_AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
+_PEM_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b")
 
 
 def store_url() -> str:
     return os.environ.get("DOCS_URL", "postgresql://conclave_mcp_reader@localhost:5432/conclave_docs")
+
+
+def write_url() -> str:
+    explicit = os.environ.get("DOCS_WRITE_URL") or os.environ.get("DOCS_INGEST_URL")
+    if explicit:
+        return explicit
+    url = store_url()
+    if "conclave_mcp_reader" in url:
+        return url.replace("conclave_mcp_reader", "conclave_ingest", 1)
+    return url
+
+
+def _scan_publish_dlp(text: str, deny_regex: str = "") -> str | None:
+    if not text:
+        return None
+    if _AWS_KEY_RE.search(text):
+        return "blocked by DLP: contains AWS access key"
+    if _PEM_KEY_RE.search(text):
+        return "blocked by DLP: contains private key material"
+    for m in _JWT_RE.finditer(text):
+        hdr = m.group(0).split(".", 1)[0]
+        try:
+            pad = "=" * ((4 - len(hdr) % 4) % 4)
+            decoded = json.loads(base64.urlsafe_b64decode(hdr + pad))
+            if isinstance(decoded, dict) and ("alg" in decoded or "typ" in decoded):
+                return "blocked by DLP: contains bearer token / JWT"
+        except ValueError:
+            continue
+    extra = (deny_regex or "").strip() or os.environ.get("CONCLAVE_EXPORT_DENY_REGEX", "").strip()
+    if extra:
+        try:
+            if re.search(extra, text, re.IGNORECASE):
+                return "blocked by platform DLP policy"
+        except re.error:
+            return "blocked: invalid platform export_deny_regex"
+    return None
+
+
+def _chunk_text(body: str, max_chars: int = 1500) -> list[str]:
+    paras = [p.strip() for p in re.split(r"\n\s*\n+", body.strip()) if p.strip()]
+    if not paras:
+        return [body.strip()]
+    chunks: list[str] = []
+    cur = ""
+    for p in paras:
+        if cur and len(cur) + len(p) + 2 > max_chars:
+            chunks.append(cur)
+            cur = p
+        else:
+            cur = f"{cur}\n\n{p}" if cur else p
+        while len(cur) > max_chars:
+            chunks.append(cur[:max_chars])
+            cur = cur[max_chars:].strip()
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _meta_result(call, payload: dict, *, status: str = "ok", approval_id: str | None = None, label_ids: list[int] | None = None, is_error: bool = False) -> CallToolResult:
+    meta = ToolResultMeta(
+        label_ids=label_ids or [], server=SERVER, epoch=call.claims.epoch, task_id=call.claims.task_id,
+        status=status, approval_id=approval_id,
+    )
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(payload, default=str))],
+        isError=is_error,
+        _meta={CONCLAVE_META_KEY: meta.model_dump()},
+    )
 
 
 async def _ensure_vector_version(conn) -> tuple[int, ...]:
@@ -242,6 +317,102 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
         return await labeled_result(
             call, core, SERVER, [], extra_label_ids=label_ids, artifact_ids=[artifact_id],
             payload=[{"artifact_id": artifact_id, "documents": [d["doc_id"] for d in docs]}],
+        )
+
+    @server.tool(
+        name="publish",
+        description="Publish a research note or credit memo into the firm's searchable document library with explicit ACG label groups. Requires human approval by default; enforces DLP and IFC scoping.",
+    )
+    async def publish(
+        title: str,
+        body: str,
+        source: str = "conclave",
+        label_groups: list[str] | None = None,
+    ) -> CallToolResult:
+        try:
+            call = await guard.check("publish")
+        except PermissionError as exc:
+            return refused(exc)
+        clean_title = (title or "").strip()[:240]
+        clean_body = (body or "").strip()
+        clean_source = (source or "conclave").strip()[:120] or "conclave"
+        if not clean_title or not clean_body:
+            return text_result("title and body are required", is_error=True)
+
+        rt_cfg = await core.runtime_config(max_age=2.0)
+        dlp_err = _scan_publish_dlp(f"{clean_title}\n{clean_body}", str(rt_cfg.get("export_deny_regex") or ""))
+        if dlp_err:
+            return _meta_result(call, {"status": "declined", "reason": dlp_err}, status="declined", is_error=True)
+
+        clean_groups = sorted({g.strip() for g in (label_groups or []) if isinstance(g, str) and g.strip()})
+        label_info = await core.label_set_info(call.claims.task_id)
+        task_labels = sorted({int(x) for x in (label_info.get("label_ids") or [])})
+
+        if clean_groups:
+            lid = await core.intern_label(all_of=clean_groups)
+            permitted = set((await core.epoch(call.claims.space, call.claims.epoch, max_age=0)).permitted_label_ids)
+            if lid not in permitted:
+                return _meta_result(
+                    call,
+                    {"status": "declined", "reason": "target label_groups are outside this room's permitted scope"},
+                    status="declined",
+                    is_error=True,
+                )
+        elif len(task_labels) == 1:
+            lid = task_labels[0]
+        elif not task_labels:
+            lid = await core.intern_label(all_of=[])
+        else:
+            return text_result(
+                "task has multiple distinct source labels; pass explicit label_groups covering the intended readership",
+                is_error=True,
+            )
+
+        gate_args = {
+            "title": clean_title,
+            "body": clean_body,
+            "source": clean_source,
+            **({"label_groups": clean_groups} if clean_groups else {}),
+        }
+        gate = await core.check_tool_approval(call.claims.task_id, f"{SERVER}.publish", gate_args)
+        if gate.get("status") == "approval_required":
+            return _meta_result(
+                call,
+                {"status": "approval_required", "approval_id": gate.get("approval_id"), "approver": gate.get("approver")},
+                status="approval_required",
+                approval_id=gate.get("approval_id"),
+            )
+        if gate.get("status") not in ("ok", "approved"):
+            return _meta_result(
+                call,
+                {"status": "declined", "reason": gate.get("reason") or "not approved"},
+                status="declined",
+                approval_id=gate.get("approval_id"),
+                is_error=True,
+            )
+
+        chunks = _chunk_text(clean_body)
+        vecs = await asyncio.to_thread(emb.embed, chunks)
+        doc_id = f"doc_{uuid.uuid4().hex[:12]}"
+        async with await connect(write_url(), application_name=call.claims.task_id) as conn:
+            await conn.execute(
+                """insert into document (doc_id, title, source, uri, acg_all_of, acg_any_of, label_id)
+                   values (%s, %s, %s, %s, %s, '{}', %s)""",
+                (doc_id, clean_title, clean_source, f"conclave://task/{call.claims.task_id}", clean_groups, lid),
+            )
+            for idx, (chunk_text, vec) in enumerate(zip(chunks, vecs, strict=True)):
+                await conn.execute(
+                    """insert into chunk (chunk_id, doc_id, ord, text, embedding, label_id)
+                       values (%s, %s, %s, %s, %s::vector, %s)""",
+                    (f"{doc_id}_c{idx}", doc_id, idx, chunk_text, to_pgvector(vec), lid),
+                )
+            await conn.commit()
+
+        return _meta_result(
+            call,
+            {"ok": True, "doc_id": doc_id, "title": clean_title, "source": clean_source, "chunks": len(chunks), "label_id": lid},
+            label_ids=[lid],
+            approval_id=gate.get("approval_id"),
         )
 
     return server

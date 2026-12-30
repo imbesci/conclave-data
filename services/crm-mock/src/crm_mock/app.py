@@ -6,16 +6,19 @@ service account that is allowed to ask on behalf of any user. That is how many v
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import os
 import secrets
 import threading
+import uuid
 from pathlib import Path
 from typing import Annotated
 
 from conclave_telemetry import instrument_asgi_app, setup_telemetry
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from pydantic import BaseModel, Field
 
 _CRM_MOCK_SERVICE = os.environ.get("OTEL_SERVICE_NAME") or "conclave-crm-mock"
 setup_telemetry(_CRM_MOCK_SERVICE, instrument_psycopg=False, instrument_botocore=False)
@@ -26,6 +29,18 @@ app = FastAPI(
 instrument_asgi_app(app, service_name=_CRM_MOCK_SERVICE)
 _NOTES_LOCK = threading.Lock()
 _NOTES_CACHE: tuple[str, int, int, list[dict], list[dict] | None] | None = None
+_CREATED_NOTES: list[dict] = []
+
+
+class NoteCreateIn(BaseModel):
+    client: str = Field(min_length=1, max_length=200)
+    title: str = Field(min_length=1, max_length=240)
+    body: str = Field(min_length=1, max_length=16000)
+    date: str | None = Field(default=None, max_length=40)
+    acl: list[str] = Field(default_factory=list, max_length=100)
+    groups: list[str] = Field(default_factory=list, max_length=50)
+    excluded_groups: list[str] = Field(default_factory=list, max_length=50)
+    author: str | None = Field(default=None, max_length=120)
 
 
 def _notes_snapshot() -> tuple[tuple[str, int, int], list[dict], list[dict] | None]:
@@ -49,14 +64,19 @@ def _notes_snapshot() -> tuple[tuple[str, int, int], list[dict], list[dict] | No
 
 def _notes() -> list[dict]:
     _, notes, _ = _notes_snapshot()
-    return notes
+    with _NOTES_LOCK:
+        extra = list(_CREATED_NOTES)
+    return [*notes, *extra] if extra else notes
 
 
 def _change_items() -> list[dict]:
     global _NOTES_CACHE
     key, notes, cached_items = _notes_snapshot()
-    if cached_items is not None:
+    with _NOTES_LOCK:
+        extra = list(_CREATED_NOTES)
+    if cached_items is not None and not extra:
         return cached_items
+    all_notes = [*notes, *extra] if extra else notes
     items = [
         {
             "id": n["id"],
@@ -65,11 +85,12 @@ def _change_items() -> list[dict]:
             "groups": list(n.get("groups") or []),
             "excluded_groups": list(n.get("excluded_groups") or []),
         }
-        for n in notes
+        for n in all_notes
     ]
-    with _NOTES_LOCK:
-        if _NOTES_CACHE is not None and _NOTES_CACHE[:3] == key and _NOTES_CACHE[4] is None:
-            _NOTES_CACHE = (*key, _NOTES_CACHE[3], items)
+    if not extra:
+        with _NOTES_LOCK:
+            if _NOTES_CACHE is not None and _NOTES_CACHE[:3] == key and _NOTES_CACHE[4] is None:
+                _NOTES_CACHE = (*key, _NOTES_CACHE[3], items)
     return items
 
 
@@ -189,6 +210,29 @@ def get(
         if _visible(n, x_on_behalf_of):
             return n
     raise HTTPException(404, "not found")
+
+
+@app.post("/api/notes", status_code=201, dependencies=[Depends(_service)])
+def create_note(body: NoteCreateIn) -> dict:
+    acl = sorted({u.strip() for u in body.acl if u and u.strip()})
+    groups = sorted({g.strip() for g in body.groups if g and g.strip()})
+    excluded = sorted({g.strip() for g in body.excluded_groups if g and g.strip()})
+    if not acl and not groups:
+        raise HTTPException(400, "either acl or groups must be provided")
+    note = {
+        "id": f"crm_{uuid.uuid4().hex[:12]}",
+        "client": body.client.strip(),
+        "title": body.title.strip(),
+        "body": body.body.strip(),
+        "date": (body.date or datetime.date.today().isoformat()).strip(),
+        "acl": acl,
+        "groups": groups,
+        **({"excluded_groups": excluded} if excluded else {}),
+        **({"author": body.author.strip()} if body.author else {}),
+    }
+    with _NOTES_LOCK:
+        _CREATED_NOTES.append(note)
+    return note
 
 
 def main() -> None:

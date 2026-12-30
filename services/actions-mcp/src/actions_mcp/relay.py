@@ -236,7 +236,7 @@ NOTE_GAVE_UP = "This email could not be sent for too long, so it was not sent."
 NOTE_UNCONFIRMED = (
     "Sending was interrupted, so this email may or may not have gone out. Check with the recipients before sending it again."
 )
-_KIND_TO_TOOL = {"email": "actions.email_send"}
+_KIND_TO_TOOL = {"email": "actions.email_send", "teams": "actions.teams_send"}
 
 
 class NotAccepted(Exception):
@@ -299,12 +299,14 @@ def _reverify_send_allowed(row: dict, cfg: dict) -> str | None:
     headers = _relay_headers()
 
     payload = row.get("payload") or {}
-    outbound_text = "\n".join(str(payload.get(k) or "") for k in ("subject", "body"))
+    outbound_text = "\n".join(str(payload.get(k) or "") for k in ("subject", "body", "message"))
     dlp_err = scan_outbound_dlp(outbound_text, str(cfg.get("export_deny_regex") or ""))
     if dlp_err:
         return dlp_err
 
     recipients = payload.get("to") if isinstance(payload, dict) else None
+    if recipients is None and row.get("kind") == "teams" and isinstance(payload, dict) and payload.get("target") and not payload.get("binding_id"):
+        recipients = [str(payload["target"])]
     need_task = bool(session_url and row.get("task_id"))
     ep_num = row.get("epoch")
     need_epoch_now = bool(need_task and ep_num is not None and row.get("space_id"))
@@ -465,7 +467,10 @@ def _record(url: str, outbox_id: str, **changes: object) -> None:
 
 def _deliver(url: str, row: dict) -> Step:
     """Send one claimed row and record the outcome."""
-    send = _send_ses if os.environ.get("CONCLAVE_RELAY") == "ses" else _send_local
+    if row.get("kind") == "teams":
+        send = _send_local
+    else:
+        send = _send_ses if os.environ.get("CONCLAVE_RELAY") == "ses" else _send_local
     oid = row["outbox_id"]
     try:
         send(row)

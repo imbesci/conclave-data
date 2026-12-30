@@ -13,6 +13,7 @@ qualify there, while explicitly desk/group-shared notes (carrying non-empty ``gr
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -22,16 +23,57 @@ import weakref
 from urllib.parse import urlsplit
 
 import httpx
-from conclave_contracts import SpaceKind
+from conclave_contracts import CONCLAVE_META_KEY, SpaceKind, ToolResultMeta
 from conclave_mcp_kit import CoreClient, Guard, build_server, labeled_result, refused, serve, text_result
-from mcp.types import CallToolResult
+from mcp.types import CallToolResult, TextContent
 
 SERVER = "crm"
 MAX_SCAN_PER_PARTICIPANT = 2000
 PAGE_SIZE = 500
 _LABEL_INTERN_CONCURRENCY = 16
 _GROUP_ID_RE = re.compile(r"^[A-Za-z0-9_.:/@-]{1,120}$")
+_AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
+_PEM_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b")
 log = logging.getLogger("conclave.crm")
+
+
+def _scan_write_dlp(text: str, deny_regex: str = "") -> str | None:
+    if not text:
+        return None
+    if _AWS_KEY_RE.search(text):
+        return "blocked by DLP: contains AWS access key"
+    if _PEM_KEY_RE.search(text):
+        return "blocked by DLP: contains private key material"
+    for m in _JWT_RE.finditer(text):
+        hdr = m.group(0).split(".", 1)[0]
+        try:
+            pad = "=" * ((4 - len(hdr) % 4) % 4)
+            decoded = json.loads(base64.urlsafe_b64decode(hdr + pad))
+            if isinstance(decoded, dict) and ("alg" in decoded or "typ" in decoded):
+                return "blocked by DLP: contains bearer token / JWT"
+        except ValueError:
+            continue
+    extra = (deny_regex or "").strip() or os.environ.get("CONCLAVE_EXPORT_DENY_REGEX", "").strip()
+    if extra:
+        try:
+            if re.search(extra, text, re.IGNORECASE):
+                return "blocked by platform DLP policy"
+        except re.error:
+            return "blocked: invalid platform export_deny_regex"
+    return None
+
+
+def _meta_result(call, payload: dict, *, status: str = "ok", approval_id: str | None = None, label_ids: list[int] | None = None, is_error: bool = False) -> CallToolResult:
+    meta = ToolResultMeta(
+        label_ids=label_ids or [], server=SERVER, epoch=call.claims.epoch, task_id=call.claims.task_id,
+        status=status, approval_id=approval_id,
+    )
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(payload, default=str))],
+        isError=is_error,
+        _meta={CONCLAVE_META_KEY: meta.model_dump()},
+    )
 
 
 def _clean_group_list(raw: object) -> list[str] | None:
@@ -296,6 +338,12 @@ class CrmClient:
         r.raise_for_status()
         return r.json()
 
+    async def create_note(self, payload: dict) -> dict:
+        c = self._client()
+        r = await c.post(f"{self.base}/api/notes", json=payload, headers=self._headers())
+        r.raise_for_status()
+        return r.json()
+
     async def list_changes(self) -> list[dict]:
         c = self._client()
         r = await c.get(f"{self.base}/api/changes", headers=self._headers())
@@ -510,6 +558,113 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
         if not items:
             return text_result("no such note", is_error=True)
         return await labeled_result(call, core, SERVER, items)
+
+    @server.tool(
+        name="create_note",
+        description="Save a structured client call or meeting note back into the CRM with explicit ACL or desk group permissions. Requires human approval by default; enforces DLP and IFC flow checks.",
+    )
+    async def create_note(
+        client: str,
+        title: str,
+        body: str,
+        groups: list[str] | None = None,
+        acl: list[str] | None = None,
+        date: str | None = None,
+    ) -> CallToolResult:
+        try:
+            call = await guard.check("create_note")
+        except PermissionError as exc:
+            return refused(exc)
+        clean_client = (client or "").strip()
+        clean_title = (title or "").strip()
+        clean_body = (body or "").strip()
+        if not clean_client or not clean_title or not clean_body:
+            return text_result("client, title, and body are required", is_error=True)
+        clean_groups = _clean_group_list(groups)
+        clean_acl = _clean_user_acl(acl)
+        if clean_groups is None or clean_acl is None:
+            return text_result("invalid groups or acl list", is_error=True)
+
+        rt_cfg = await core.runtime_config(max_age=2.0)
+        dlp_err = _scan_write_dlp(f"{clean_client}\n{clean_title}\n{clean_body}", str(rt_cfg.get("export_deny_regex") or ""))
+        if dlp_err:
+            return _meta_result(call, {"status": "declined", "reason": dlp_err}, status="declined", is_error=True)
+
+        label_info = await core.label_set_info(call.claims.task_id)
+        task_labels = list(label_info.get("label_ids") or [])
+
+        if call.epoch.kind == SpaceKind.DIVISION:
+            if not clean_groups:
+                return text_result("in a division room, specify explicit desk groups for the CRM note", is_error=True)
+            lid = await core.intern_label(all_of=clean_groups)
+            permitted = set((await core.epoch(call.claims.space, call.claims.epoch, max_age=0)).permitted_label_ids)
+            if lid not in permitted:
+                return _meta_result(call, {"status": "declined", "reason": "target groups are outside this room's permitted scope"}, status="declined", is_error=True)
+            note_acl: list[str] = []
+        else:
+            if clean_groups:
+                lid = await core.intern_label(all_of=clean_groups)
+                permitted = set((await core.epoch(call.claims.space, call.claims.epoch, max_age=0)).permitted_label_ids)
+                if lid not in permitted:
+                    return _meta_result(call, {"status": "declined", "reason": "target groups are outside this room's permitted scope"}, status="declined", is_error=True)
+                note_acl = clean_acl
+            else:
+                note_acl = clean_acl or sorted(set(call.epoch.participants or [call.claims.requested_by]))
+                if task_labels and not await core.flow_allowed(task_labels, note_acl):
+                    return _meta_result(
+                        call,
+                        {"status": "declined", "reason": "This note includes information that not all target ACL recipients may read."},
+                        status="declined",
+                        is_error=True,
+                    )
+                lid = await core.intern_label(any_of=[f"user:{u}" for u in note_acl])
+
+        gate_args = {
+            "client": clean_client,
+            "title": clean_title,
+            "body": clean_body,
+            **({"groups": clean_groups} if clean_groups else {}),
+            **({"acl": note_acl} if note_acl else {}),
+            **({"date": date.strip()} if date and date.strip() else {}),
+        }
+        gate = await core.check_tool_approval(call.claims.task_id, f"{SERVER}.create_note", gate_args)
+        if gate.get("status") == "approval_required":
+            return _meta_result(
+                call,
+                {"status": "approval_required", "approval_id": gate.get("approval_id"), "approver": gate.get("approver")},
+                status="approval_required",
+                approval_id=gate.get("approval_id"),
+            )
+        if gate.get("status") not in ("ok", "approved"):
+            return _meta_result(
+                call,
+                {"status": "declined", "reason": gate.get("reason") or "not approved"},
+                status="declined",
+                approval_id=gate.get("approval_id"),
+                is_error=True,
+            )
+
+        created = await crm.create_note({
+            "client": clean_client,
+            "title": clean_title,
+            "body": clean_body,
+            "acl": note_acl,
+            "groups": clean_groups,
+            "author": call.claims.requested_by,
+            **({"date": date.strip()} if date and date.strip() else {}),
+        })
+        try:
+            await core.emit_events([
+                {"server": SERVER, "kind": "created", "source_id": created["id"], "label_ids": [lid]}
+            ])
+        except Exception:
+            pass
+        return _meta_result(
+            call,
+            {"ok": True, "note_id": created["id"], "client": created["client"], "title": created["title"], "date": created.get("date")},
+            label_ids=[lid],
+            approval_id=gate.get("approval_id"),
+        )
 
     return server
 

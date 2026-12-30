@@ -101,7 +101,17 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
         ready=lambda: connect_sync(outbox_url()).close(),
     )
 
-    async def gated(call, tool: str, kind: str, args: dict, recipients: list[str], summary: dict) -> CallToolResult:
+    async def gated(
+        call,
+        tool: str,
+        kind: str,
+        args: dict,
+        recipients: list[str],
+        summary: dict,
+        *,
+        extra_label_ids: list[int] | None = None,
+        skip_principal_lookup: bool = False,
+    ) -> CallToolResult:
         # Guard.check("email_send") just refreshed runtime_config with max_age=0 (preserving actions_frozen
         # immediacy); read it immediately so CoreClient reuses that warm snapshot without an extra HTTP call.
         # Fail closed if runtime_config cannot be read so export_deny_regex is never silently bypassed.
@@ -115,35 +125,38 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
             async with sem:
                 return await core.principal(r)
 
-        gathered = await asyncio.gather(
-            *(_check_recipient(r) for r in recipients),
-            core.label_set_info(call.claims.task_id),
-            return_exceptions=True,
-        )
-        principal_results = gathered[:-1]
-        label_info_res = gathered[-1]
+        if skip_principal_lookup:
+            label_info = await core.label_set_info(call.claims.task_id)
+        else:
+            gathered = await asyncio.gather(
+                *(_check_recipient(r) for r in recipients),
+                core.label_set_info(call.claims.task_id),
+                return_exceptions=True,
+            )
+            principal_results = gathered[:-1]
+            label_info_res = gathered[-1]
 
-        unknown: list[str] = []
-        for r, res in zip(recipients, principal_results, strict=True):
-            if isinstance(res, BaseException):
-                raise res
-            if res is None:
-                unknown.append(r)
-        if unknown:
-            return text_result(f"unknown recipients: {', '.join(unknown)}", is_error=True)
+            unknown: list[str] = []
+            for r, res in zip(recipients, principal_results, strict=True):
+                if isinstance(res, BaseException):
+                    raise res
+                if res is None:
+                    unknown.append(r)
+            if unknown:
+                return text_result(f"unknown recipients: {', '.join(unknown)}", is_error=True)
+            if isinstance(label_info_res, BaseException):
+                raise label_info_res
+            label_info = label_info_res
 
         # DLP scan on outbound text BEFORE creating any approval or enqueueing.
-        outbound_text = "\n".join(str(args.get(k) or "") for k in ("subject", "body"))
+        outbound_text = "\n".join(str(args.get(k) or "") for k in ("subject", "body", "message"))
         dlp_err = scan_outbound_dlp(outbound_text, deny_re)
         if dlp_err:
             return _result(call, dlp_err, status="declined", is_error=True)
 
-        if isinstance(label_info_res, BaseException):
-            raise label_info_res
-        label_info = label_info_res
-        label_ids = label_info["label_ids"]
+        label_ids = sorted(set(label_info["label_ids"]) | set(extra_label_ids or []))
         untrusted = bool(label_info.get("untrusted_data_read", bool(label_ids)))
-        if not await core.flow_allowed(label_ids, recipients):
+        if recipients and not await core.flow_allowed(label_ids, recipients):
             # Say that it can't go, never which part or why: the reason would describe data someone can't see.
             return _result(call, "This work includes information that can't go to all of these recipients.",
                            status="declined", is_error=True)
@@ -182,10 +195,12 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
 
     @server.tool(
         name="email_send",
-        description="Send an email to people in the firm (principal ids), to notify a colleague or team or share a result. Needs the requester's approval; recipients must be "
-        "able to read everything this task has used.",
+        description="Send an email to people in the firm (principal ids), optionally attaching room artifact IDs, to notify a colleague or team or share a result. Needs the requester's approval by default; recipients must be "
+        "able to read everything this task has used and every attached file.",
     )
-    async def email_send(to: list[str], subject: str, body: str) -> CallToolResult:
+    async def email_send(
+        to: list[str], subject: str, body: str, attachments: list[str] | None = None
+    ) -> CallToolResult:
         try:
             call = await guard.check("email_send")
         except PermissionError as exc:
@@ -193,10 +208,68 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
         to = sorted(set(to))
         if not to:
             return text_result("no recipients", is_error=True)
-        args = {"to": to, "subject": subject, "body": body}
+        clean_attachments = sorted({a.strip() for a in (attachments or []) if isinstance(a, str) and a.strip()})
+        att_labels: list[int] = []
+        att_meta: list[dict] = []
+        for aid in clean_attachments:
+            try:
+                art = await core.artifact(aid, task_id=call.claims.task_id)
+            except Exception as exc:
+                return text_result(f"cannot attach artifact {aid}: {exc}", is_error=True)
+            att_labels.extend(int(x) for x in (art.get("label_ids") or []))
+            att_meta.append({
+                "artifact_id": art.get("artifact_id") or aid,
+                "name": art.get("title") or art.get("name") or aid,
+                "size_bytes": art.get("size_bytes") or 0,
+            })
+        args: dict = {"to": to, "subject": subject, "body": body}
+        if clean_attachments:
+            args["attachments"] = clean_attachments
         # Include the full body so the approver can inspect every line before approving (no truncation blind spot).
-        summary = {"action": "Send email", "to": to, "subject": subject, "preview": body[:280], "body": body}
-        return await gated(call, "email_send", "email", args, to, summary)
+        summary: dict = {"action": "Send email", "to": to, "subject": subject, "preview": body[:280], "body": body}
+        if att_meta:
+            summary["attachments"] = att_meta
+        return await gated(call, "email_send", "email", args, to, summary, extra_label_ids=att_labels)
+
+    @server.tool(
+        name="teams_send",
+        description="Send a message to a colleague (principal id) or a linked Microsoft Teams channel binding. Needs approval by default; recipients must be permitted to read everything this task has used.",
+    )
+    async def teams_send(target: str, message: str, binding_id: str | None = None) -> CallToolResult:
+        try:
+            call = await guard.check("teams_send")
+        except PermissionError as exc:
+            return refused(exc)
+        clean_target = (target or "").strip()
+        clean_binding = (binding_id or "").strip()
+        if not clean_target:
+            return text_result("target is required", is_error=True)
+        if not (message or "").strip():
+            return text_result("message cannot be empty", is_error=True)
+        # If target is a principal ID, flow-check directly against that principal; if targeting a channel binding,
+        # flow-check against the current room's participants (or requester if personal).
+        person = await core.principal(clean_target)
+        if person is not None:
+            recipients = [clean_target]
+            skip_lookup = True
+        elif clean_binding:
+            recipients = sorted(set(call.epoch.participants or [call.claims.requested_by]))
+            skip_lookup = True
+        else:
+            return text_result(f"unknown recipient '{clean_target}' (pass a valid principal_id or a Teams binding_id)", is_error=True)
+        args: dict = {"target": clean_target, "message": message}
+        if clean_binding:
+            args["binding_id"] = clean_binding
+        summary: dict = {
+            "action": "Send Teams message",
+            "target": clean_target,
+            "preview": message[:280],
+            "body": message,
+            **({"binding_id": clean_binding} if clean_binding else {}),
+        }
+        return await gated(
+            call, "teams_send", "teams", args, recipients, summary, skip_principal_lookup=skip_lookup
+        )
 
     return server
 
