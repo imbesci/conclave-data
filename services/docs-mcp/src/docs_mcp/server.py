@@ -253,7 +253,16 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
                 )
             ).fetchone()
         if not doc:
-            return text_result("no such document", is_error=True)
+            return text_result(
+                json.dumps(
+                    {
+                        "error": "no such document",
+                        "lookup_tools": ["docs__search"],
+                        "hint": "Call docs__search to find readable doc_id values.",
+                    }
+                ),
+                is_error=True,
+            )
         chunks = doc["chunks"]
         if isinstance(chunks, str):
             chunks = json.loads(chunks)
@@ -272,6 +281,7 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             ev["pages"] = len(pages)
         item = {
             "id": doc["doc_id"],
+            "doc_id": doc["doc_id"],
             "label_id": doc["label_id"],
             "title": doc["title"],
             "source": doc["source"],
@@ -301,7 +311,17 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
                 )
             ).fetchall()
             if not docs:
-                return text_result("nothing to export", is_error=True)
+                return text_result(
+                    json.dumps(
+                        {
+                            "error": "nothing to export",
+                            "doc_ids": doc_ids,
+                            "lookup_tools": ["docs__search"],
+                            "hint": "Call docs__search to obtain readable doc_id values before calling docs__export.",
+                        }
+                    ),
+                    is_error=True,
+                )
             found_ids = [d["doc_id"] for d in docs]
             chunks = await (
                 await conn.execute(
@@ -322,7 +342,7 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
 
     @server.tool(
         name="publish",
-        description="Publish a research note or credit memo into the firm's searchable document library with explicit ACG label_groups (or audience='firm_wide' when explicitly publishing unlabelled firm-wide content). Requires human approval by default; enforces DLP and IFC scoping.",
+        description="Publish a research note or credit memo into the firm's searchable document library with explicit ACG label_groups (from conclave__list_groups) or audience='firm_wide' when explicitly publishing unlabelled firm-wide content. Requires human approval by default; enforces DLP and IFC scoping.",
     )
     async def publish(
         title: str,
@@ -342,9 +362,22 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
         clean_audience = (audience or "").strip().lower()
         clean_call_id = (call_id or "").strip()[:200] or None
         if not clean_title or not clean_body:
-            return text_result("title and body are required", is_error=True)
+            missing = [k for k, v in (("title", clean_title), ("body", clean_body)) if not v]
+            return text_result(
+                json.dumps({"error": "title and body are required", "missing_parameters": missing}),
+                is_error=True,
+            )
         if clean_audience and clean_audience != "firm_wide":
-            return text_result("audience may only be 'firm_wide' (or omit and specify label_groups)", is_error=True)
+            return text_result(
+                json.dumps(
+                    {
+                        "error": "audience may only be 'firm_wide' (or omit and specify label_groups)",
+                        "invalid_parameters": ["audience"],
+                        "lookup_tools": ["conclave__list_groups"],
+                    }
+                ),
+                is_error=True,
+            )
 
         rt_cfg = await core.runtime_config(max_age=2.0)
         dlp_err = _scan_publish_dlp(f"{clean_title}\n{clean_body}", str(rt_cfg.get("export_deny_regex") or ""))
@@ -353,7 +386,15 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
 
         clean_groups = sorted({g.strip() for g in (label_groups or []) if isinstance(g, str) and g.strip()})
         if clean_groups and clean_audience == "firm_wide":
-            return text_result("pass either label_groups or audience='firm_wide', not both", is_error=True)
+            return text_result(
+                json.dumps(
+                    {
+                        "error": "pass either label_groups or audience='firm_wide', not both",
+                        "invalid_parameters": ["label_groups", "audience"],
+                    }
+                ),
+                is_error=True,
+            )
 
         async def _resolve_and_verify_label() -> tuple[int, list[str], list[str], str] | CallToolResult:
             label_info = await core.label_set_info(call.claims.task_id)
@@ -413,11 +454,25 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
                 return lid, [], [], "Firm-wide (all employees)"
             if not task_labels or len(task_labels) == 1:
                 return text_result(
-                    "specify explicit label_groups (or audience='firm_wide' to publish to everyone in the firm)",
+                    json.dumps(
+                        {
+                            "error": "specify explicit label_groups (or audience='firm_wide' to publish to everyone in the firm)",
+                            "missing_parameters": ["label_groups | audience"],
+                            "lookup_tools": ["conclave__list_groups"],
+                            "hint": "Call conclave__list_groups to retrieve valid ACG group_ids for label_groups, or set audience='firm_wide' if publishing unlabelled firm-wide content.",
+                        }
+                    ),
                     is_error=True,
                 )
             return text_result(
-                "task has multiple distinct source labels; pass explicit label_groups at least as restrictive as every source label",
+                json.dumps(
+                    {
+                        "error": "task has multiple distinct source labels; pass explicit label_groups at least as restrictive as every source label",
+                        "missing_parameters": ["label_groups"],
+                        "lookup_tools": ["conclave__list_groups"],
+                        "hint": "Call conclave__list_groups to select valid ACG group_ids covering every source read by this task.",
+                    }
+                ),
                 is_error=True,
             )
 
@@ -509,7 +564,16 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
 
         return _meta_result(
             call,
-            {"ok": True, "doc_id": doc_id, "title": clean_title, "source": clean_source, "chunks": len(chunks), "label_id": lid},
+            {
+                "ok": True,
+                "doc_id": doc_id,
+                "title": clean_title,
+                "source": clean_source,
+                "chunks": len(chunks),
+                "label_id": lid,
+                "audience": audience_label,
+                "label_groups": doc_all_of,
+            },
             label_ids=[lid],
             approval_id=gate.get("approval_id"),
         )

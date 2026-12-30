@@ -500,3 +500,113 @@ async def test_actions_email_attachments_teams_crm_note_and_docs_publish(stack, 
 
     with crm_mock_app._NOTES_LOCK:
         crm_mock_app._CREATED_NOTES.clear()
+
+
+@pytest.mark.asyncio
+async def test_parameterized_mcp_responses_and_missing_param_hints(stack):
+    """All MCP servers return structured parameter IDs and actionable lookup_tools hints on missing/invalid params."""
+    s_url = stack["session"].url
+    b_url = stack["broker"].url
+    c = httpx.Client(headers=_hdrs(), timeout=15)
+
+    c.post(
+        f"{s_url}/v1/agent-definitions",
+        json={
+            "role": "mcp_param_tester",
+            "version": 1,
+            "description": "test",
+            "tools": [
+                "store1.search",
+                "store1.get",
+                "store1.aggregate",
+                "docs.search",
+                "docs.read",
+                "docs.publish",
+                "crm.search",
+                "crm.get",
+                "crm.create_note",
+                "actions.email_send",
+                "actions.teams_send",
+            ],
+            "delegates": [],
+            "model_tier": "lead",
+            "instructions": "test",
+            "max_turns": 10,
+        },
+    ).raise_for_status()
+    c.post(f"{s_url}/v1/groups", json={"group_id": "param_desk", "display_name": "Param Desk"})
+    c.post(f"{s_url}/v1/principals", json={"principal_id": "p_alice", "display_name": "Alice P", "groups": ["param_desk"]})
+    sp = c.post(f"{s_url}/v1/spaces", json={"kind": "personal", "name": "Alice Param", "created_by": "p_alice"}).json()
+    tid = c.post(
+        f"{s_url}/v1/tasks",
+        json={"space_id": sp["space_id"], "requested_by": "p_alice", "agent_role": "mcp_param_tester"},
+    ).json()["task_id"]
+
+    def mint(tool: str) -> str:
+        res = c.post(f"{b_url}/v1/task-tokens", json={"task_id": tid, "tool": tool})
+        assert res.status_code == 200, res.text
+        return res.json()["token"]
+
+    # 1. actions.email_send missing recipients -> structured JSON pointing to conclave__list_people
+    res_no_to = await _call_mcp(
+        f"{stack['actions'].url}/mcp", mint("actions.email_send"), "email_send", {"to": [], "subject": "Hi", "body": "Body"}
+    )
+    assert res_no_to.is_error is True
+    err_no_to = json.loads(res_no_to.content[0].text)
+    assert "to" in err_no_to["missing_parameters"]
+    assert "conclave__list_people" in err_no_to["lookup_tools"]
+
+    # 2. actions.teams_send missing both target and binding_id -> points to list_people & list_channels
+    res_no_teams = await _call_mcp(
+        f"{stack['actions'].url}/mcp", mint("actions.teams_send"), "teams_send", {"message": "Hello"}
+    )
+    assert res_no_teams.is_error is True
+    err_no_teams = json.loads(res_no_teams.content[0].text)
+    assert "conclave__list_people" in err_no_teams["lookup_tools"]
+    assert "conclave__list_channels" in err_no_teams["lookup_tools"]
+
+    # 3. docs.publish missing label_groups/audience -> points to conclave__list_groups
+    res_doc_hint = await _call_mcp(
+        f"{stack['docs'].url}/mcp", mint("docs.publish"), "publish", {"title": "Memo", "body": "Details"}
+    )
+    assert res_doc_hint.is_error is True
+    err_doc_hint = json.loads(res_doc_hint.content[0].text)
+    assert "conclave__list_groups" in err_doc_hint["lookup_tools"]
+
+    # 4. docs.read unknown doc -> uniform error pointing to docs__search
+    res_doc_miss = await _call_mcp(
+        f"{stack['docs'].url}/mcp", mint("docs.read"), "read", {"doc_id": "doc_missing_xyz"}
+    )
+    assert res_doc_miss.is_error is True
+    err_doc_miss = json.loads(res_doc_miss.content[0].text)
+    assert err_doc_miss["error"] == "no such document"
+    assert "docs__search" in err_doc_miss["lookup_tools"]
+
+    # 5. crm.get unknown note -> uniform error pointing to crm__search
+    res_crm_miss = await _call_mcp(
+        f"{stack['crm'].url}/mcp", mint("crm.get"), "get", {"note_id": "note_missing_xyz"}
+    )
+    assert res_crm_miss.is_error is True
+    err_crm_miss = json.loads(res_crm_miss.content[0].text)
+    assert err_crm_miss["error"] == "no such note"
+    assert "crm__search" in err_crm_miss["lookup_tools"]
+
+    # 6. store1.get unknown record & store1.aggregate bad field -> structured JSON hints
+    res_s1_miss = await _call_mcp(
+        f"{stack['store1'].url}/mcp", mint("store1.get"), "get", {"record_id": "rec_missing_xyz"}
+    )
+    assert res_s1_miss.is_error is True
+    err_s1_miss = json.loads(res_s1_miss.content[0].text)
+    assert err_s1_miss["error"] == "no such record"
+    assert "store1__search" in err_s1_miss["lookup_tools"]
+
+    res_s1_agg = await _call_mcp(
+        f"{stack['store1'].url}/mcp",
+        mint("store1.aggregate"),
+        "aggregate",
+        {"kind": "exposure", "sum_field": "bad_col", "group_by": "sector"},
+    )
+    assert res_s1_agg.is_error is True
+    err_s1_agg = json.loads(res_s1_agg.content[0].text)
+    assert "sum_field" in err_s1_agg["invalid_parameters"]
+    assert "exposure" in err_s1_agg["allowed_sum_fields"]

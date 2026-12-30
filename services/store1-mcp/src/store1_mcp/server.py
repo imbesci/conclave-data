@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import math
 import os
 import re
@@ -75,6 +76,7 @@ def store_url() -> str:
 def _item(row: dict, *, query: str = "") -> dict:
     return {
         "id": row["record_id"],
+        "record_id": row["record_id"],
         "label_id": row["label_id"],
         "kind": row["kind"],
         "title": row["title"],
@@ -146,7 +148,16 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             ).fetchone()
         if not row:
             # Same answer whether the record is missing or hidden: the store never confirms what it withholds.
-            return text_result("no such record", is_error=True)
+            return text_result(
+                json.dumps(
+                    {
+                        "error": "no such record",
+                        "lookup_tools": ["store1__search"],
+                        "hint": "Call store1__search to find readable warehouse record_ids.",
+                    }
+                ),
+                is_error=True,
+            )
         return await labeled_result(call, core, SERVER, [_item(row)])
 
     @server.tool(
@@ -162,7 +173,20 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
         except PermissionError as exc:
             return refused(exc)
         if sum_field not in ALLOWED_FIELDS or group_by not in ALLOWED_GROUPS:
-            return text_result("unsupported field", is_error=True)
+            return text_result(
+                json.dumps(
+                    {
+                        "error": "unsupported field",
+                        "invalid_parameters": [
+                            *(["sum_field"] if sum_field not in ALLOWED_FIELDS else []),
+                            *(["group_by"] if group_by not in ALLOWED_GROUPS else []),
+                        ],
+                        "allowed_sum_fields": sorted(ALLOWED_FIELDS),
+                        "allowed_group_by": sorted(ALLOWED_GROUPS),
+                    }
+                ),
+                is_error=True,
+            )
         async with labeled_tx(store_url(), call.permitted, application_name=call.claims.task_id) as conn:
             rows = await (
                 await conn.execute(
@@ -321,7 +345,18 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
                 )
             ).fetchall()
         if not rows:
-            return text_result("nothing matched", is_error=True)
+            return text_result(
+                json.dumps(
+                    {
+                        "error": "nothing matched",
+                        "query": query,
+                        "kind": kind,
+                        "lookup_tools": ["store1__search"],
+                        "hint": "Broaden query/kind or call store1__search first to verify matching warehouse records.",
+                    }
+                ),
+                is_error=True,
+            )
         more, rows = len(rows) > 5000, rows[:5000]
         fields = sorted({k for r in rows for k in r["body"]})
         buf = io.StringIO()

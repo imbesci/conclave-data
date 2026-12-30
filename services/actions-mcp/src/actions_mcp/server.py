@@ -176,7 +176,18 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
                 if res is None:
                     unknown.append(r)
             if unknown:
-                return text_result(f"unknown recipients: {', '.join(unknown)}", is_error=True)
+                return text_result(
+                    json.dumps(
+                        {
+                            "error": f"unknown recipients: {', '.join(unknown)}",
+                            "invalid_parameters": ["to"],
+                            "unknown_recipients": unknown,
+                            "lookup_tools": ["conclave__list_people"],
+                            "hint": "Call conclave__list_people to look up valid colleague principal_ids for 'to'.",
+                        }
+                    ),
+                    is_error=True,
+                )
             if isinstance(label_info_res, BaseException):
                 raise label_info_res
             label_info = label_info_res
@@ -241,13 +252,30 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
             ).fetchone()
             await conn.commit()
         state = "queued" if row["inserted"] else f"already {row['status']}"
-        return _result(call, json.dumps({"status": state, "outbox_id": row["outbox_id"], "approval_id": apr["approval_id"],
-                                         "note": row["note"] or _STATE_NOTES[row["status"]]}),
-                       approval_id=apr["approval_id"])
+        reply_payload: dict = {
+            "status": state,
+            "outbox_id": row["outbox_id"],
+            "approval_id": apr["approval_id"],
+            "note": row["note"] or _STATE_NOTES[row["status"]],
+        }
+        if kind == "email":
+            reply_payload["to"] = args.get("to") or []
+            if args.get("attachments"):
+                reply_payload["attachments"] = args["attachments"]
+        elif kind == "teams":
+            if args.get("target"):
+                reply_payload["target"] = args["target"]
+            if args.get("binding_id"):
+                reply_payload["binding_id"] = args["binding_id"]
+        return _result(
+            call,
+            json.dumps(reply_payload),
+            approval_id=apr["approval_id"],
+        )
 
     @server.tool(
         name="email_send",
-        description="Send an email to people in the firm (principal ids), optionally attaching room artifact IDs, to notify a colleague or team or share a result. Needs the requester's approval by default; recipients must be "
+        description="Send an email to people in the firm (principal_ids from conclave__list_people), optionally attaching room artifact_ids (from artifacts__list or room_files__search), to notify a colleague or team or share a result. Needs the requester's approval by default; recipients must be "
         "able to read everything this task has used and every attached file.",
     )
     async def email_send(
@@ -259,9 +287,27 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
             return refused(exc)
         to = sorted(set(to))
         if not to:
-            return text_result("no recipients", is_error=True)
+            return text_result(
+                json.dumps(
+                    {
+                        "error": "no recipients",
+                        "missing_parameters": ["to"],
+                        "lookup_tools": ["conclave__list_people"],
+                        "hint": "Call conclave__list_people to look up valid colleague principal_ids for 'to'.",
+                    }
+                ),
+                is_error=True,
+            )
         if "\r" in subject or "\n" in subject:
-            return text_result("email subject cannot contain newline characters", is_error=True)
+            return text_result(
+                json.dumps(
+                    {
+                        "error": "email subject cannot contain newline characters",
+                        "invalid_parameters": ["subject"],
+                    }
+                ),
+                is_error=True,
+            )
         rt_cfg = await core.runtime_config(max_age=2.0)
         deny_re = str(rt_cfg.get("export_deny_regex") or "")
         clean_attachments = sorted({a.strip() for a in (attachments or []) if isinstance(a, str) and a.strip()})
@@ -272,7 +318,18 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
                 art = await core.artifact(aid, task_id=call.claims.task_id)
                 att_bytes = await asyncio.to_thread(load_artifact_bytes, art)
             except Exception as exc:  # noqa: BLE001 - from core, a disk or a bucket: said, and nothing is sent
-                return text_result(f"cannot attach artifact {aid}: {exc}", is_error=True)
+                return text_result(
+                    json.dumps(
+                        {
+                            "error": f"cannot attach artifact {aid}: {exc}",
+                            "invalid_parameters": ["attachments"],
+                            "artifact_id": aid,
+                            "lookup_tools": ["artifacts__list", "room_files__search"],
+                            "hint": "Pass valid artifact_id values from this room (use artifacts__list or room_files__search).",
+                        }
+                    ),
+                    is_error=True,
+                )
             att_name = str(art.get("title") or art.get("name") or aid)
             # H7: DLP-scan attachment content and bind SHA-256 of the approved bytes into the approval summary.
             att_dlp = scan_attachment_bytes_dlp(att_name, att_bytes, deny_re)
@@ -296,7 +353,7 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
 
     @server.tool(
         name="teams_send",
-        description="Send a message to either a colleague (target principal_id) or a linked Microsoft Teams channel (binding_id), never both. Needs approval by default; recipients must be permitted to read everything this task has used.",
+        description="Send a message to either a colleague (target principal_id from conclave__list_people) or a linked Microsoft Teams channel (binding_id from conclave__list_channels), never both. Needs approval by default; recipients must be permitted to read everything this task has used.",
     )
     async def teams_send(message: str, target: str = "", binding_id: str | None = None) -> CallToolResult:
         try:
@@ -306,12 +363,33 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
         clean_target = (target or "").strip()
         clean_binding = (binding_id or "").strip()
         if not (message or "").strip():
-            return text_result("message cannot be empty", is_error=True)
+            return text_result(
+                json.dumps({"error": "message cannot be empty", "missing_parameters": ["message"]}),
+                is_error=True,
+            )
         # H8: Forbid passing both target types and validate channel bindings against the current room in core.
         if clean_target and clean_binding:
-            return text_result("pass either target (a colleague's principal_id) or binding_id (a linked Teams channel), not both", is_error=True)
+            return text_result(
+                json.dumps(
+                    {
+                        "error": "pass either target (a colleague's principal_id) or binding_id (a linked Teams channel), not both",
+                        "invalid_parameters": ["target", "binding_id"],
+                    }
+                ),
+                is_error=True,
+            )
         if not clean_target and not clean_binding:
-            return text_result("pass either target (principal_id) or binding_id", is_error=True)
+            return text_result(
+                json.dumps(
+                    {
+                        "error": "pass either target (principal_id) or binding_id",
+                        "missing_parameters": ["target | binding_id"],
+                        "lookup_tools": ["conclave__list_people", "conclave__list_channels"],
+                        "hint": "Call conclave__list_people for a colleague principal_id or conclave__list_channels for a linked Teams binding_id.",
+                    }
+                ),
+                is_error=True,
+            )
 
         if clean_binding:
             label_info_pre = await core.label_set_info(call.claims.task_id)
@@ -322,7 +400,16 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
             if not binding:
                 return _result(
                     call,
-                    "unknown or disabled Teams channel binding for this room",
+                    json.dumps(
+                        {
+                            "status": "declined",
+                            "reason": "unknown or disabled Teams channel binding for this room",
+                            "invalid_parameters": ["binding_id"],
+                            "binding_id": clean_binding,
+                            "lookup_tools": ["conclave__list_channels"],
+                            "hint": "Call conclave__list_channels to list active Teams binding_ids linked to this room.",
+                        }
+                    ),
                     status="declined",
                     is_error=True,
                 )
@@ -338,7 +425,18 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
         else:
             person = await core.principal(clean_target)
             if person is None:
-                return text_result(f"unknown recipient '{clean_target}' (pass a valid principal_id or a Teams binding_id)", is_error=True)
+                return text_result(
+                    json.dumps(
+                        {
+                            "error": f"unknown recipient '{clean_target}' (pass a valid principal_id or a Teams binding_id)",
+                            "invalid_parameters": ["target"],
+                            "target": clean_target,
+                            "lookup_tools": ["conclave__list_people", "conclave__list_channels"],
+                            "hint": "Call conclave__list_people to find valid colleague principal_ids, or conclave__list_channels for Teams channel binding_ids.",
+                        }
+                    ),
+                    is_error=True,
+                )
             recipients = [clean_target]
             skip_lookup = True
         args: dict = {"target": clean_target, "message": message}

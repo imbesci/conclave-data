@@ -354,6 +354,7 @@ class CrmClient:
 def _format_note(n: dict, lid: int) -> dict:
     return {
         "id": n["id"],
+        "note_id": n["id"],
         "label_id": lid,
         "title": n["title"],
         "client": n.get("client"),
@@ -551,17 +552,35 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
             note = await crm.get_desk(note_id)
             items = await shared_desk([note] if note else [], call, guard_started=guard_started)
             if not items:
-                return text_result("no such note", is_error=True)
+                return text_result(
+                    json.dumps(
+                        {
+                            "error": "no such note",
+                            "lookup_tools": ["crm__search"],
+                            "hint": "Call crm__search to find readable CRM note_ids.",
+                        }
+                    ),
+                    is_error=True,
+                )
             return await labeled_result(call, core, SERVER, items)
         note = await crm.get_shared(call.epoch.participants, note_id)
         items = await _label_and_filter([note] if note else [], call, guard_started=guard_started)
         if not items:
-            return text_result("no such note", is_error=True)
+            return text_result(
+                json.dumps(
+                    {
+                        "error": "no such note",
+                        "lookup_tools": ["crm__search"],
+                        "hint": "Call crm__search to find readable CRM note_ids.",
+                    }
+                ),
+                is_error=True,
+            )
         return await labeled_result(call, core, SERVER, items)
 
     @server.tool(
         name="create_note",
-        description="Save a structured client call or meeting note back into the CRM with explicit ACL or desk group permissions. Requires human approval by default; enforces DLP and IFC flow checks.",
+        description="Save a structured client call or meeting note back into the CRM with explicit ACL (principal_ids from conclave__list_people) or desk group permissions (group_ids from conclave__list_groups). Requires human approval by default; enforces DLP and IFC flow checks.",
     )
     async def create_note(
         client: str,
@@ -581,11 +600,27 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
         clean_body = (body or "").strip()
         clean_call_id = (call_id or "").strip()[:200] or None
         if not clean_client or not clean_title or not clean_body:
-            return text_result("client, title, and body are required", is_error=True)
+            missing = [k for k, v in (("client", clean_client), ("title", clean_title), ("body", clean_body)) if not v]
+            return text_result(
+                json.dumps({"error": "client, title, and body are required", "missing_parameters": missing}),
+                is_error=True,
+            )
         clean_groups = _clean_group_list(groups)
         clean_acl = _clean_user_acl(acl)
         if clean_groups is None or clean_acl is None:
-            return text_result("invalid groups or acl list", is_error=True)
+            return text_result(
+                json.dumps(
+                    {
+                        "error": "invalid groups or acl list",
+                        "invalid_parameters": [
+                            *(["groups"] if clean_groups is None else []),
+                            *(["acl"] if clean_acl is None else []),
+                        ],
+                        "lookup_tools": ["conclave__list_groups", "conclave__list_people"],
+                    }
+                ),
+                is_error=True,
+            )
 
         rt_cfg = await core.runtime_config(max_age=2.0)
         dlp_err = _scan_write_dlp(f"{clean_client}\n{clean_title}\n{clean_body}", str(rt_cfg.get("export_deny_regex") or ""))
@@ -598,7 +633,17 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
 
             if call.epoch.kind == SpaceKind.DIVISION:
                 if not clean_groups:
-                    return text_result("in a division room, specify explicit desk groups for the CRM note", is_error=True)
+                    return text_result(
+                        json.dumps(
+                            {
+                                "error": "in a division room, specify explicit desk groups for the CRM note",
+                                "missing_parameters": ["groups"],
+                                "lookup_tools": ["conclave__list_groups"],
+                                "hint": "Call conclave__list_groups to get valid desk group_ids for this division room.",
+                            }
+                        ),
+                        is_error=True,
+                    )
                 lid = await core.intern_label(all_of=clean_groups)
                 permitted = set((await core.epoch(call.claims.space, call.claims.epoch, max_age=0)).permitted_label_ids)
                 if lid not in permitted:
@@ -699,7 +744,15 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
             log.warning("a new note was saved but not announced", exc_info=True)
         return _meta_result(
             call,
-            {"ok": True, "note_id": created["id"], "client": created["client"], "title": created["title"], "date": created.get("date")},
+            {
+                "ok": True,
+                "note_id": created["id"],
+                "client": created["client"],
+                "title": created["title"],
+                "date": created.get("date"),
+                "groups": clean_groups,
+                "acl": note_acl,
+            },
             label_ids=[lid],
             approval_id=gate.get("approval_id"),
         )
