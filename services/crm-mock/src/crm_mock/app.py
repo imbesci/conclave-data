@@ -41,6 +41,7 @@ class NoteCreateIn(BaseModel):
     groups: list[str] = Field(default_factory=list, max_length=50)
     excluded_groups: list[str] = Field(default_factory=list, max_length=50)
     author: str | None = Field(default=None, max_length=120)
+    idempotency_key: str | None = Field(default=None, max_length=256)
 
 
 def _notes_snapshot() -> tuple[tuple[str, int, int], list[dict], list[dict] | None]:
@@ -219,6 +220,12 @@ def create_note(body: NoteCreateIn) -> dict:
     excluded = sorted({g.strip() for g in body.excluded_groups if g and g.strip()})
     if not acl and not groups:
         raise HTTPException(400, "either acl or groups must be provided")
+    idem = (body.idempotency_key or "").strip()
+    if idem:
+        with _NOTES_LOCK:
+            for existing in _CREATED_NOTES:
+                if existing.get("_idempotency_key") == idem:
+                    return {k: v for k, v in existing.items() if k != "_idempotency_key"}
     note = {
         "id": f"crm_{uuid.uuid4().hex[:12]}",
         "client": body.client.strip(),
@@ -229,10 +236,11 @@ def create_note(body: NoteCreateIn) -> dict:
         "groups": groups,
         **({"excluded_groups": excluded} if excluded else {}),
         **({"author": body.author.strip()} if body.author else {}),
+        **({"_idempotency_key": idem} if idem else {}),
     }
     with _NOTES_LOCK:
         _CREATED_NOTES.append(note)
-    return note
+    return {k: v for k, v in note.items() if k != "_idempotency_key"}
 
 
 def main() -> None:

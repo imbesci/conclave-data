@@ -17,6 +17,7 @@ import json
 import os
 import re
 import uuid
+from pathlib import Path
 
 from conclave_contracts import CONCLAVE_META_KEY, ToolResultMeta
 from conclave_mcp_kit import CoreClient, Guard, build_server, refused, serve, text_result
@@ -79,6 +80,43 @@ _STATE_NOTES = {
     "blocked": "It was not sent.",
     "unconfirmed": "It may or may not have gone out. Do not send it again without asking.",
 }
+
+
+def load_artifact_bytes(art: dict) -> bytes:
+    """Load exact bytes for an email attachment artifact (inline content, local file://, or S3)."""
+    if art.get("inline_content") is not None:
+        return str(art["inline_content"]).encode("utf-8")
+    uri = str(art.get("uri") or "").strip()
+    if uri.startswith("file://"):
+        p = Path(uri.removeprefix("file://"))
+        if not p.is_file():
+            raise ValueError(f"attachment file not found: {p.name}")
+        return p.read_bytes()
+    if uri.startswith("s3://"):
+        import boto3
+
+        rest = uri.removeprefix("s3://")
+        bucket, _, key = rest.partition("/")
+        if not bucket or not key:
+            raise ValueError("invalid s3 attachment URI")
+        obj = boto3.client("s3").get_object(Bucket=bucket, Key=key)
+        return obj["Body"].read()
+    raise ValueError("attachment bytes are not available for outbound delivery")
+
+
+def scan_attachment_bytes_dlp(name: str, data: bytes, deny_regex: str = "") -> str | None:
+    """DLP-scan attachment name and UTF-8 decodable text content (H7)."""
+    err = scan_outbound_dlp(name, deny_regex)
+    if err:
+        return err
+    sample = data[:512_000]
+    try:
+        decoded = sample.decode("utf-8")
+    except UnicodeDecodeError:
+        decoded = sample.decode("utf-8", errors="ignore")
+    if decoded:
+        return scan_outbound_dlp(decoded, deny_regex)
+    return None
 
 
 def _result(call, text: str, *, status: str = "ok", approval_id: str | None = None, label_ids: list[int] | None = None,
@@ -208,60 +246,80 @@ def create(core: CoreClient | None = None, jwks: dict | None = None):
         to = sorted(set(to))
         if not to:
             return text_result("no recipients", is_error=True)
+        rt_cfg = await core.runtime_config(max_age=2.0)
+        deny_re = str(rt_cfg.get("export_deny_regex") or "")
         clean_attachments = sorted({a.strip() for a in (attachments or []) if isinstance(a, str) and a.strip()})
         att_labels: list[int] = []
         att_meta: list[dict] = []
         for aid in clean_attachments:
             try:
                 art = await core.artifact(aid, task_id=call.claims.task_id)
+                att_bytes = await asyncio.to_thread(load_artifact_bytes, art)
             except Exception as exc:
                 return text_result(f"cannot attach artifact {aid}: {exc}", is_error=True)
+            att_name = str(art.get("title") or art.get("name") or aid)
+            # H7: DLP-scan attachment content and bind SHA-256 of the approved bytes into the approval summary.
+            att_dlp = scan_attachment_bytes_dlp(att_name, att_bytes, deny_re)
+            if att_dlp:
+                return _result(call, att_dlp, status="declined", is_error=True)
             att_labels.extend(int(x) for x in (art.get("label_ids") or []))
             att_meta.append({
                 "artifact_id": art.get("artifact_id") or aid,
-                "name": art.get("title") or art.get("name") or aid,
-                "size_bytes": art.get("size_bytes") or 0,
+                "name": att_name,
+                "size_bytes": len(att_bytes),
+                "sha256": hashlib.sha256(att_bytes).hexdigest(),
             })
         args: dict = {"to": to, "subject": subject, "body": body}
         if clean_attachments:
             args["attachments"] = clean_attachments
-        # Include the full body so the approver can inspect every line before approving (no truncation blind spot).
-        summary: dict = {"action": "Send email", "to": to, "subject": subject, "preview": body[:280], "body": body}
+        # Include canonical args (M3) and full body + attachment hashes so approver & send_gate verify exact bytes.
+        summary: dict = {"action": "Send email", "args": args, "to": to, "subject": subject, "preview": body[:280], "body": body}
         if att_meta:
             summary["attachments"] = att_meta
         return await gated(call, "email_send", "email", args, to, summary, extra_label_ids=att_labels)
 
     @server.tool(
         name="teams_send",
-        description="Send a message to a colleague (principal id) or a linked Microsoft Teams channel binding. Needs approval by default; recipients must be permitted to read everything this task has used.",
+        description="Send a message to either a colleague (target principal_id) or a linked Microsoft Teams channel (binding_id), never both. Needs approval by default; recipients must be permitted to read everything this task has used.",
     )
-    async def teams_send(target: str, message: str, binding_id: str | None = None) -> CallToolResult:
+    async def teams_send(message: str, target: str = "", binding_id: str | None = None) -> CallToolResult:
         try:
             call = await guard.check("teams_send")
         except PermissionError as exc:
             return refused(exc)
         clean_target = (target or "").strip()
         clean_binding = (binding_id or "").strip()
-        if not clean_target:
-            return text_result("target is required", is_error=True)
         if not (message or "").strip():
             return text_result("message cannot be empty", is_error=True)
-        # If target is a principal ID, flow-check directly against that principal; if targeting a channel binding,
-        # flow-check against the current room's participants (or requester if personal).
-        person = await core.principal(clean_target)
-        if person is not None:
-            recipients = [clean_target]
-            skip_lookup = True
-        elif clean_binding:
+        # H8: Forbid passing both target types and validate channel bindings against the current room in core.
+        if clean_target and clean_binding:
+            return text_result("pass either target (a colleague's principal_id) or binding_id (a linked Teams channel), not both", is_error=True)
+        if not clean_target and not clean_binding:
+            return text_result("pass either target (principal_id) or binding_id", is_error=True)
+
+        if clean_binding:
+            binding = await core.verify_channel_binding(call.claims.space, clean_binding, provider="teams")
+            if not binding:
+                return _result(
+                    call,
+                    "unknown or disabled Teams channel binding for this room",
+                    status="declined",
+                    is_error=True,
+                )
             recipients = sorted(set(call.epoch.participants or [call.claims.requested_by]))
             skip_lookup = True
         else:
-            return text_result(f"unknown recipient '{clean_target}' (pass a valid principal_id or a Teams binding_id)", is_error=True)
+            person = await core.principal(clean_target)
+            if person is None:
+                return text_result(f"unknown recipient '{clean_target}' (pass a valid principal_id or a Teams binding_id)", is_error=True)
+            recipients = [clean_target]
+            skip_lookup = True
         args: dict = {"target": clean_target, "message": message}
         if clean_binding:
             args["binding_id"] = clean_binding
         summary: dict = {
             "action": "Send Teams message",
+            "args": args,
             "target": clean_target,
             "preview": message[:280],
             "body": message,

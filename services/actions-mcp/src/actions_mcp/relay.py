@@ -22,8 +22,11 @@ import argparse
 import asyncio
 import atexit
 import contextlib
+from email.message import EmailMessage
+import hashlib
 import json
 import logging
+import mimetypes
 import os
 import signal
 import threading
@@ -46,7 +49,7 @@ from temporalio.exceptions import ApplicationError
 from temporalio.worker import Worker
 
 from .outbox_workflow import AttendEmail
-from .server import digest, outbox_url, scan_outbound_dlp
+from .server import digest, load_artifact_bytes, outbox_url, scan_attachment_bytes_dlp, scan_outbound_dlp
 
 try:
     from psycopg_pool import ConnectionPool
@@ -299,17 +302,77 @@ def _reverify_send_allowed(row: dict, cfg: dict) -> str | None:
     headers = _relay_headers()
 
     payload = row.get("payload") or {}
+    deny_re = str(cfg.get("export_deny_regex") or "")
     outbound_text = "\n".join(str(payload.get(k) or "") for k in ("subject", "body", "message"))
-    dlp_err = scan_outbound_dlp(outbound_text, str(cfg.get("export_deny_regex") or ""))
+    dlp_err = scan_outbound_dlp(outbound_text, deny_re)
     if dlp_err:
         return dlp_err
 
+    # H8: Forbid mixed Teams target + binding_id and re-verify channel binding in core before sending.
+    is_teams_binding = row.get("kind") == "teams" and isinstance(payload, dict) and bool(payload.get("binding_id"))
+    if row.get("kind") == "teams" and isinstance(payload, dict) and payload.get("target") and payload.get("binding_id"):
+        return "blocked: Teams message cannot specify both target and binding_id"
+    if is_teams_binding:
+        if not session_url or not row.get("space_id"):
+            return "blocked: cannot verify Teams channel binding without session service"
+        br = _http_get(
+            f"{session_url}/v1/spaces/{row['space_id']}/channel-bindings/{payload['binding_id']}",
+            headers=headers,
+            params={"provider": "teams"},
+            timeout=5,
+        )
+        if br.status_code != 200:
+            return "blocked: Teams channel binding is no longer valid or enabled for this room"
+
+    # H7: Re-verify every email attachment: live access, SHA-256 against approved digest, DLP scan, and labels.
+    attachments = payload.get("attachments") if (isinstance(payload, dict) and row.get("kind") == "email") else None
+    att_label_ids: list[int] = []
+    if attachments:
+        if not session_url or not row.get("task_id"):
+            return "blocked: cannot verify email attachments without session service"
+        apr_r = _http_get(f"{session_url}/v1/approvals/{row['approval_id']}", headers=headers, timeout=5)
+        if apr_r.status_code != 200:
+            return "blocked: cannot verify approved attachment digests"
+        apr_summary = apr_r.json().get("summary") or {}
+        approved_digests = {
+            str(a.get("artifact_id")): str(a.get("sha256") or "")
+            for a in (apr_summary.get("attachments") or [])
+            if isinstance(a, dict)
+        }
+        verified_attachments: list[dict[str, Any]] = []
+        for aid in attachments:
+            art_r = _http_get(
+                f"{session_url}/v1/artifacts/{aid}",
+                headers=headers,
+                params={"task_id": row["task_id"]},
+                timeout=5,
+            )
+            if art_r.status_code != 200:
+                return f"blocked: attachment {aid} is no longer accessible"
+            art = art_r.json()
+            try:
+                att_bytes = load_artifact_bytes(art)
+            except Exception:
+                return f"blocked: attachment {aid} bytes are unavailable"
+            actual_sha = hashlib.sha256(att_bytes).hexdigest()
+            expected_sha = approved_digests.get(str(aid))
+            if not expected_sha or actual_sha != expected_sha:
+                return f"blocked: attachment {aid} changed after approval"
+            att_name = str(art.get("title") or art.get("name") or aid)
+            att_dlp = scan_attachment_bytes_dlp(att_name, att_bytes, deny_re)
+            if att_dlp:
+                return att_dlp
+            att_label_ids.extend(int(x) for x in (art.get("label_ids") or []))
+            verified_attachments.append({"name": att_name, "bytes": att_bytes, "sha256": actual_sha})
+        row["_verified_attachments"] = verified_attachments
+
+    effective_labels = sorted({*(int(x) for x in (row.get("label_ids") or [])), *att_label_ids})
     recipients = payload.get("to") if isinstance(payload, dict) else None
     if recipients is None and row.get("kind") == "teams" and isinstance(payload, dict) and payload.get("target") and not payload.get("binding_id"):
         recipients = [str(payload["target"])]
     need_task = bool(session_url and row.get("task_id"))
     ep_num = row.get("epoch")
-    need_epoch_now = bool(need_task and ep_num is not None and row.get("space_id"))
+    need_epoch_now = bool((need_task or is_teams_binding) and ep_num is not None and row.get("space_id"))
     need_send_check = bool(session_url)
     need_flow = bool(policy_url and isinstance(recipients, list) and recipients)
 
@@ -342,11 +405,11 @@ def _reverify_send_allowed(row: dict, cfg: dict) -> str | None:
             return str(verdict.get("reason") or "blocked: the content has not passed its check")
         return None
 
-    def _post_flow() -> bool:
+    def _post_flow(readers: list[str] | None = None) -> bool:
         r = _http_post(
             f"{policy_url}/v1/flow-check",
             headers=headers,
-            json={"label_ids": list(row.get("label_ids") or []), "readers": recipients},
+            json={"label_ids": effective_labels, "readers": readers if readers is not None else recipients},
             timeout=5,
         )
         r.raise_for_status()
@@ -366,19 +429,24 @@ def _reverify_send_allowed(row: dict, cfg: dict) -> str | None:
     if tasks:
         wait(tasks.values())
 
+    epoch_info_row: dict | None = None
     if "task" in tasks:
         task = tasks["task"].result()
         if task.get("status") == "cancelled":
             return "blocked: originating task was cancelled"
         if "epoch" in tasks:
-            if tasks["epoch"].result().get("end_reason") == "revocation":
+            epoch_info_row = tasks["epoch"].result()
+            if epoch_info_row.get("end_reason") == "revocation":
                 return "blocked: originating epoch ended by an entitlement revocation"
         elif (
             task.get("epoch") is not None
             and row.get("space_id")
-            and _get_epoch(task["epoch"]).get("end_reason") == "revocation"
         ):
-            return "blocked: originating epoch ended by an entitlement revocation"
+            epoch_info_row = _get_epoch(task["epoch"])
+            if epoch_info_row.get("end_reason") == "revocation":
+                return "blocked: originating epoch ended by an entitlement revocation"
+    elif "epoch" in tasks:
+        epoch_info_row = tasks["epoch"].result()
 
     if "send_check" in tasks:
         reason = tasks["send_check"].result()
@@ -387,6 +455,15 @@ def _reverify_send_allowed(row: dict, cfg: dict) -> str | None:
 
     if "flow" in tasks and not tasks["flow"].result():
         return "blocked: recipients are no longer permitted to receive this work"
+
+    # H8: Re-check live flow against ALL current room participants for Teams channel bindings!
+    if is_teams_binding:
+        if not policy_url or not epoch_info_row:
+            return "blocked: cannot verify room readership for Teams channel binding"
+        binding_readers = sorted(set(epoch_info_row.get("participants") or [row.get("requested_by") or ""]))
+        binding_readers = [r for r in binding_readers if r]
+        if not binding_readers or not _post_flow(binding_readers):
+            return "blocked: room members are no longer permitted to receive this work"
     return None
 
 
@@ -406,12 +483,30 @@ def _send_ses(row: dict) -> None:
             "CONCLAVE_EMAIL_DOMAIN and CONCLAVE_EMAIL_FROM must be configured to real domains for SES relay mode"
         )
     p = row["payload"]
+    to_addrs = [f"{u}@{domain}" for u in p["to"]]
     client = _ses_client()
+    # H7: When attachments are present, build a raw MIME email with the SHA-256-verified bytes.
+    if p.get("attachments"):
+        verified = row.get("_verified_attachments")
+        if not verified or len(verified) != len(p["attachments"]):
+            raise NotAccepted("approved attachment bytes could not be verified before sending")
+        msg = EmailMessage()
+        msg["From"] = sender
+        msg["To"] = ", ".join(to_addrs)
+        msg["Subject"] = str(p["subject"])
+        msg.set_content(str(p["body"]))
+        for att in verified:
+            ctype, _ = mimetypes.guess_type(att["name"])
+            maintype, _, subtype = (ctype or "application/octet-stream").partition("/")
+            msg.add_attachment(att["bytes"], maintype=maintype, subtype=subtype or "octet-stream", filename=att["name"])
+        content: dict[str, Any] = {"Raw": {"Data": msg.as_bytes()}}
+    else:
+        content = {"Simple": {"Subject": {"Data": p["subject"]}, "Body": {"Text": {"Data": p["body"]}}}}
     try:
         client.send_email(
             FromEmailAddress=sender,
-            Destination={"ToAddresses": [f"{u}@{domain}" for u in p["to"]]},
-            Content={"Simple": {"Subject": {"Data": p["subject"]}, "Body": {"Text": {"Data": p["body"]}}}},
+            Destination={"ToAddresses": to_addrs},
+            Content=content,
         )
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") in ("MessageRejected", "BadRequestException"):
@@ -419,6 +514,27 @@ def _send_ses(row: dict) -> None:
         raise
     except HTTPClientError as exc:  # no answer in time, or the connection closed; failing to connect is another error
         raise MaybeSent(str(exc)) from exc
+
+
+def _send_teams_production(row: dict) -> None:
+    """H8: Fail closed in production when no real Teams outbound delivery service is configured."""
+    outbound_url = os.environ.get("CONCLAVE_TEAMS_OUTBOUND_URL", "").strip()
+    if not outbound_url:
+        raise NotAccepted("Teams outbound delivery is not configured in production (CONCLAVE_TEAMS_OUTBOUND_URL unset)")
+    resp = _http_post(
+        outbound_url,
+        headers=_relay_headers(),
+        json={
+            "outbox_id": row["outbox_id"],
+            "space_id": row.get("space_id"),
+            "requested_by": row.get("requested_by"),
+            **row["payload"],
+        },
+        timeout=15,
+    )
+    if 400 <= resp.status_code < 500:
+        raise NotAccepted(f"Teams outbound endpoint refused delivery ({resp.status_code}): {resp.text[:200]}")
+    resp.raise_for_status()
 
 
 class Step(NamedTuple):
@@ -467,10 +583,11 @@ def _record(url: str, outbox_id: str, **changes: object) -> None:
 
 def _deliver(url: str, row: dict) -> Step:
     """Send one claimed row and record the outcome."""
+    is_prod_relay = os.environ.get("CONCLAVE_RELAY") == "ses"
     if row.get("kind") == "teams":
-        send = _send_local
+        send = _send_teams_production if is_prod_relay else _send_local
     else:
-        send = _send_ses if os.environ.get("CONCLAVE_RELAY") == "ses" else _send_local
+        send = _send_ses if is_prod_relay else _send_local
     oid = row["outbox_id"]
     try:
         send(row)
@@ -642,6 +759,8 @@ def attend(outbox_id: str, url: str | None = None) -> Step:
                 (outbox_id,),
             ).fetchone()
             conn.commit()  # from here on no other relay, and no later run of this one, sends it again
+    if "_verified_attachments" in row:
+        claimed["_verified_attachments"] = row["_verified_attachments"]
 
     deliver_ctx = (
         start_span("outbox.deliver", parent_carrier=parent_carrier, **domain_fields)

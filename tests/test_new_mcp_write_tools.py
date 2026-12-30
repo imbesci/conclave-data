@@ -30,7 +30,7 @@ async def _call_mcp(url: str, token: str, tool: str, args: dict):
 
 
 @pytest.mark.asyncio
-async def test_actions_email_attachments_teams_crm_note_and_docs_publish(stack):
+async def test_actions_email_attachments_teams_crm_note_and_docs_publish(stack, tmp_path):
     s_url = stack["session"].url
     b_url = stack["broker"].url
     c = httpx.Client(headers=_hdrs(), timeout=15)
@@ -79,6 +79,8 @@ async def test_actions_email_attachments_teams_crm_note_and_docs_publish(stack):
 
     # 1. actions.email_send with an attached artifact carrying deal_secret label -> blocked from w_bob!
     secret_lid = c.post(f"{stack['policy'].url}/v1/labels:intern", json={"all_of": ["deal_secret"]}).json()["label_id"]
+    p_secret = tmp_path / "secret.md"
+    p_secret.write_text("Top secret", encoding="utf-8")
     art_secret = c.post(
         f"{s_url}/v1/artifacts",
         json={
@@ -86,15 +88,16 @@ async def test_actions_email_attachments_teams_crm_note_and_docs_publish(stack):
             "epoch": 1,
             "task_id": tid,
             "label_ids": [secret_lid],
-            "uri": "inline://secret.md",
+            "uri": f"file://{p_secret}",
             "title": "Secret Memo",
             "name": "secret.md",
             "kind": "markdown",
             "render_mode": "markdown",
-            "size_bytes": 10,
-            "inline_content": "Top secret",
+            "size_bytes": len(p_secret.read_bytes()),
         },
     ).json()
+    p_clean = tmp_path / "public.md"
+    p_clean.write_text("Hello Bob", encoding="utf-8")
     art_clean = c.post(
         f"{s_url}/v1/artifacts",
         json={
@@ -102,13 +105,12 @@ async def test_actions_email_attachments_teams_crm_note_and_docs_publish(stack):
             "epoch": 1,
             "task_id": tid,
             "label_ids": [],
-            "uri": "inline://public.md",
+            "uri": f"file://{p_clean}",
             "title": "Public Summary",
             "name": "public.md",
             "kind": "markdown",
             "render_mode": "markdown",
-            "size_bytes": 9,
-            "inline_content": "Hello Bob",
+            "size_bytes": len(p_clean.read_bytes()),
         },
     ).json()
 
@@ -207,10 +209,28 @@ async def test_actions_email_attachments_teams_crm_note_and_docs_publish(stack):
     finally:
         c.delete(f"{s_url}/v1/tool-approvals/crm.create_note", params={"actor": "w_admin"})
 
-    # 4. docs.publish: default pauses for approval; unpromoted publishes & becomes searchable via docs.search!
-    res_doc_wait = await _call_mcp(
+    # 4. docs.publish: C2 blocks publishing from `tid` (now tainted by Alice's private user:w_alice CRM note)
+    # to the wider desk_credit group!
+    res_doc_priv_taint = await _call_mcp(
         f"{stack['docs'].url}/mcp",
         mint("docs.publish"),
+        "publish",
+        {"title": "Blocked Private Leak", "body": "Notes from private CRM search", "label_groups": ["desk_credit"]},
+    )
+    assert res_doc_priv_taint.is_error is True
+
+    # On a clean untainted task: default pauses for approval; unpromoted publishes & becomes searchable via docs.search!
+    task_docs = c.post(f"{s_url}/v1/tasks", json={"space_id": space_id, "requested_by": "w_alice", "agent_role": "mcp_write_tester"}).json()
+    tid_docs = task_docs["task_id"]
+
+    def mint_docs(tool: str) -> str:
+        res = c.post(f"{b_url}/v1/task-tokens", json={"task_id": tid_docs, "tool": tool})
+        assert res.status_code == 200, res.text
+        return res.json()["token"]
+
+    res_doc_wait = await _call_mcp(
+        f"{stack['docs'].url}/mcp",
+        mint_docs("docs.publish"),
         "publish",
         {"title": "Credit Desk Outlook", "body": "Senior secured spreads tightened 25 bps.", "label_groups": ["desk_credit"]},
     )
@@ -220,19 +240,127 @@ async def test_actions_email_attachments_teams_crm_note_and_docs_publish(stack):
     try:
         res_doc_ok = await _call_mcp(
             f"{stack['docs'].url}/mcp",
-            mint("docs.publish"),
+            mint_docs("docs.publish"),
             "publish",
-            {"title": "Credit Desk Outlook Q4", "body": "Senior secured spreads tightened 25 bps across European CLOs.", "label_groups": ["desk_credit"]},
+            {"title": "Credit Desk Outlook Q4", "body": "Senior secured spreads tightened 25 bps across European CLOs.", "label_groups": ["desk_credit"], "call_id": "doc_call_1"},
         )
         pub = json.loads(res_doc_ok.content[0].text)
         assert pub["ok"] is True and pub["doc_id"].startswith("doc_") and pub["chunks"] >= 1
 
+        # M1: Replaying the same call_id is idempotent and returns the same doc_id
+        res_doc_dup = await _call_mcp(
+            f"{stack['docs'].url}/mcp",
+            mint_docs("docs.publish"),
+            "publish",
+            {"title": "Credit Desk Outlook Q4", "body": "Senior secured spreads tightened 25 bps across European CLOs.", "label_groups": ["desk_credit"], "call_id": "doc_call_1"},
+        )
+        pub_dup = json.loads(res_doc_dup.content[0].text)
+        assert pub_dup["doc_id"] == pub["doc_id"]
+
         res_doc_read = await _call_mcp(
             f"{stack['docs'].url}/mcp",
-            mint("docs.read"),
+            mint_docs("docs.read"),
             "read",
             {"doc_id": pub["doc_id"]},
         )
         assert "European CLOs" in res_doc_read.content[0].text
+
+        # C2: Taint the task with deal_secret -> attempting to publish with only ["desk_credit"] MUST be declined (no label downgrade)!
+        c.post(
+            f"{s_url}/v1/tasks/{tid_docs}/reads",
+            json={"server": "docs", "items": [{"object_ref": "secret_memo_1", "label_id": secret_lid}]},
+        ).raise_for_status()
+        res_downgrade_doc = await _call_mcp(
+            f"{stack['docs'].url}/mcp",
+            mint_docs("docs.publish"),
+            "publish",
+            {"title": "Downgraded", "body": "Secret deal data", "label_groups": ["desk_credit"], "call_id": "doc_down_1"},
+        )
+        assert res_downgrade_doc.is_error is True
+
+        # C2: crm.create_note also blocks label downgrade (groups=["desk_credit"]) AND blocks groups+acl leaking to w_bob!
+        c.put(f"{s_url}/v1/tool-approvals/crm.create_note", json={"actor": "w_admin", "mode": "none"})
+        try:
+            res_downgrade_crm = await _call_mcp(
+                f"{stack['crm'].url}/mcp",
+                mint_docs("crm.create_note"),
+                "create_note",
+                {"client": "Northwind", "title": "Down", "body": "Secret", "groups": ["desk_credit"], "call_id": "crm_down_1"},
+            )
+            assert res_downgrade_crm.is_error is True
+
+            res_acl_leak_crm = await _call_mcp(
+                f"{stack['crm'].url}/mcp",
+                mint_docs("crm.create_note"),
+                "create_note",
+                {"client": "Northwind", "title": "Leak", "body": "Secret", "groups": ["desk_credit", "deal_secret"], "acl": ["w_bob"], "call_id": "crm_down_2"},
+            )
+            assert res_acl_leak_crm.is_error is True
+
+            # M1: Valid call_id replay on crm.create_note is idempotent
+            res_crm_id1 = await _call_mcp(
+                f"{stack['crm'].url}/mcp",
+                mint_docs("crm.create_note"),
+                "create_note",
+                {"client": "Northwind", "title": "Secret Valid", "body": "Covered", "groups": ["desk_credit", "deal_secret"], "call_id": "crm_idem_1"},
+            )
+            res_crm_id2 = await _call_mcp(
+                f"{stack['crm'].url}/mcp",
+                mint_docs("crm.create_note"),
+                "create_note",
+                {"client": "Northwind", "title": "Secret Valid", "body": "Covered", "groups": ["desk_credit", "deal_secret"], "call_id": "crm_idem_1"},
+            )
+            assert json.loads(res_crm_id1.content[0].text)["note_id"] == json.loads(res_crm_id2.content[0].text)["note_id"]
+        finally:
+            c.delete(f"{s_url}/v1/tool-approvals/crm.create_note", params={"actor": "w_admin"})
     finally:
         c.delete(f"{s_url}/v1/tool-approvals/docs.publish", params={"actor": "w_admin"})
+
+    # H7: Email attachment containing a secret AWS key is blocked by DLP before approval
+    p_dlp = tmp_path / "creds.txt"
+    p_dlp.write_text("key=AKIAIOSFODNN7EXAMPLE", encoding="utf-8")
+    art_dlp = c.post(
+        f"{s_url}/v1/artifacts",
+        json={
+            "space_id": space_id,
+            "epoch": 1,
+            "task_id": tid,
+            "label_ids": [],
+            "uri": f"file://{p_dlp}",
+            "title": "Creds",
+            "name": "creds.txt",
+            "kind": "markdown",
+            "render_mode": "markdown",
+            "size_bytes": len(p_dlp.read_bytes()),
+        },
+    ).json()
+    res_att_dlp = await _call_mcp(
+        f"{stack['actions'].url}/mcp",
+        mint("actions.email_send"),
+        "email_send",
+        {"to": ["w_alice"], "subject": "Clean", "body": "Clean", "attachments": [art_dlp["artifact_id"]]},
+    )
+    assert res_att_dlp.is_error is True
+    assert "DLP" in res_att_dlp.content[0].text or "AWS" in res_att_dlp.content[0].text or "blocked" in res_att_dlp.content[0].text.lower()
+
+    # H8: Teams rejects both target + binding_id, and rejects bogus binding_id
+    res_t_both = await _call_mcp(
+        f"{stack['actions'].url}/mcp",
+        mint("actions.teams_send"),
+        "teams_send",
+        {"target": "w_alice", "binding_id": "bnd_fake", "message": "Hi"},
+    )
+    assert res_t_both.is_error is True
+    res_t_bad_bind = await _call_mcp(
+        f"{stack['actions'].url}/mcp",
+        mint("actions.teams_send"),
+        "teams_send",
+        {"binding_id": "bnd_nonexistent", "message": "Hi"},
+    )
+    assert res_t_bad_bind.is_error is True
+
+    # H8: Production relay fails closed for Teams when CONCLAVE_TEAMS_OUTBOUND_URL is unset
+    from actions_mcp.relay import NotAccepted, _send_teams_production
+
+    with pytest.raises(NotAccepted):
+        _send_teams_production({"outbox_id": "out_test", "payload": {"target": "w_alice", "message": "Hi"}})

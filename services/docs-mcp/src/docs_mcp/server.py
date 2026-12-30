@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import re
@@ -328,6 +329,7 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
         body: str,
         source: str = "conclave",
         label_groups: list[str] | None = None,
+        call_id: str | None = None,
     ) -> CallToolResult:
         try:
             call = await guard.check("publish")
@@ -336,6 +338,7 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
         clean_title = (title or "").strip()[:240]
         clean_body = (body or "").strip()
         clean_source = (source or "conclave").strip()[:120] or "conclave"
+        clean_call_id = (call_id or "").strip()[:200] or None
         if not clean_title or not clean_body:
             return text_result("title and body are required", is_error=True)
 
@@ -345,28 +348,83 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             return _meta_result(call, {"status": "declined", "reason": dlp_err}, status="declined", is_error=True)
 
         clean_groups = sorted({g.strip() for g in (label_groups or []) if isinstance(g, str) and g.strip()})
-        label_info = await core.label_set_info(call.claims.task_id)
-        task_labels = sorted({int(x) for x in (label_info.get("label_ids") or [])})
 
-        if clean_groups:
-            lid = await core.intern_label(all_of=clean_groups)
-            permitted = set((await core.epoch(call.claims.space, call.claims.epoch, max_age=0)).permitted_label_ids)
-            if lid not in permitted:
-                return _meta_result(
-                    call,
-                    {"status": "declined", "reason": "target label_groups are outside this room's permitted scope"},
-                    status="declined",
-                    is_error=True,
-                )
-        elif len(task_labels) == 1:
-            lid = task_labels[0]
-        elif not task_labels:
-            lid = await core.intern_label(all_of=[])
-        else:
+        async def _resolve_and_verify_label() -> tuple[int, list[str], list[str]] | CallToolResult:
+            label_info = await core.label_set_info(call.claims.task_id)
+            task_labels = sorted({int(x) for x in (label_info.get("label_ids") or [])})
+            if clean_groups:
+                lid = await core.intern_label(all_of=clean_groups)
+                permitted = set((await core.epoch(call.claims.space, call.claims.epoch, max_age=0)).permitted_label_ids)
+                if lid not in permitted:
+                    return _meta_result(
+                        call,
+                        {"status": "declined", "reason": "target label_groups are outside this room's permitted scope"},
+                        status="declined",
+                        is_error=True,
+                    )
+                # C2: Prevent label downgrading — target audience MUST be permitted to read every task read label.
+                if task_labels:
+                    target_reads = await core.permitted_for_declared([clean_groups])
+                    if not set(task_labels) <= target_reads:
+                        return _meta_result(
+                            call,
+                            {"status": "declined", "reason": "target label_groups are less restrictive than the data this task has read"},
+                            status="declined",
+                            is_error=True,
+                        )
+                return lid, clean_groups, []
+            if len(task_labels) == 1:
+                lid = task_labels[0]
+                lbl = await core.get_label(lid)
+                if lbl.get("none_of"):
+                    return _meta_result(
+                        call,
+                        {"status": "declined", "reason": "content with exclusion barrier labels cannot be published without explicit approved label_groups"},
+                        status="declined",
+                        is_error=True,
+                    )
+                return lid, list(lbl.get("all_of") or []), list(lbl.get("any_of") or [])
+            if not task_labels:
+                lid = await core.intern_label(all_of=[])
+                return lid, [], []
             return text_result(
-                "task has multiple distinct source labels; pass explicit label_groups covering the intended readership",
+                "task has multiple distinct source labels; pass explicit label_groups at least as restrictive as every source label",
                 is_error=True,
             )
+
+        resolved = await _resolve_and_verify_label()
+        if isinstance(resolved, CallToolResult):
+            return resolved
+        lid, doc_all_of, doc_any_of = resolved
+
+        # M1: Deterministic idempotent doc_id when call_id is provided.
+        doc_id = (
+            f"doc_{hashlib.sha256(f'{call.claims.task_id}:{clean_call_id}'.encode()).hexdigest()[:12]}"
+            if clean_call_id
+            else f"doc_{uuid.uuid4().hex[:12]}"
+        )
+        if clean_call_id:
+            async with await connect(write_url(), application_name=call.claims.task_id) as conn:
+                existing = await (
+                    await conn.execute("select doc_id, title, source, label_id from document where doc_id = %s", (doc_id,))
+                ).fetchone()
+                if existing:
+                    cnt = await (
+                        await conn.execute("select count(*)::int as n from chunk where doc_id = %s", (doc_id,))
+                    ).fetchone()
+                    return _meta_result(
+                        call,
+                        {
+                            "ok": True,
+                            "doc_id": existing["doc_id"],
+                            "title": existing["title"],
+                            "source": existing["source"],
+                            "chunks": int((cnt or {}).get("n") or 0),
+                            "label_id": existing["label_id"],
+                            "idempotent": True,
+                        },
+                        label_ids=[int(existing["label_id"])],
+                    )
 
         gate_args = {
             "title": clean_title,
@@ -374,7 +432,7 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             "source": clean_source,
             **({"label_groups": clean_groups} if clean_groups else {}),
         }
-        gate = await core.check_tool_approval(call.claims.task_id, f"{SERVER}.publish", gate_args)
+        gate = await core.check_tool_approval(call.claims.task_id, f"{SERVER}.publish", gate_args, call_id=clean_call_id)
         if gate.get("status") == "approval_required":
             return _meta_result(
                 call,
@@ -391,21 +449,32 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
                 is_error=True,
             )
 
+        # C2 TOCTOU re-check: re-verify label dominance & room scope right before writing!
+        rechecked = await _resolve_and_verify_label()
+        if isinstance(rechecked, CallToolResult):
+            return rechecked
+        lid, doc_all_of, doc_any_of = rechecked
+
         chunks = _chunk_text(clean_body)
         vecs = await asyncio.to_thread(emb.embed, chunks)
-        doc_id = f"doc_{uuid.uuid4().hex[:12]}"
         async with await connect(write_url(), application_name=call.claims.task_id) as conn:
-            await conn.execute(
-                """insert into document (doc_id, title, source, uri, acg_all_of, acg_any_of, label_id)
-                   values (%s, %s, %s, %s, %s, '{}', %s)""",
-                (doc_id, clean_title, clean_source, f"conclave://task/{call.claims.task_id}", clean_groups, lid),
-            )
-            for idx, (chunk_text, vec) in enumerate(zip(chunks, vecs, strict=True)):
+            inserted = await (
                 await conn.execute(
-                    """insert into chunk (chunk_id, doc_id, ord, text, embedding, label_id)
-                       values (%s, %s, %s, %s, %s::vector, %s)""",
-                    (f"{doc_id}_c{idx}", doc_id, idx, chunk_text, to_pgvector(vec), lid),
+                    """insert into document (doc_id, title, source, uri, acg_all_of, acg_any_of, label_id)
+                       values (%s, %s, %s, %s, %s, %s, %s)
+                       on conflict (doc_id) do nothing
+                       returning doc_id""",
+                    (doc_id, clean_title, clean_source, f"conclave://task/{call.claims.task_id}", doc_all_of, doc_any_of, lid),
                 )
+            ).fetchone()
+            if inserted:
+                for idx, (chunk_text, vec) in enumerate(zip(chunks, vecs, strict=True)):
+                    await conn.execute(
+                        """insert into chunk (chunk_id, doc_id, ord, text, embedding, label_id)
+                           values (%s, %s, %s, %s, %s::vector, %s)
+                           on conflict (chunk_id) do nothing""",
+                        (f"{doc_id}_c{idx}", doc_id, idx, chunk_text, to_pgvector(vec), lid),
+                    )
             await conn.commit()
 
         return _meta_result(
