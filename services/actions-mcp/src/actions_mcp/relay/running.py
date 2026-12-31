@@ -111,13 +111,15 @@ async def _connect() -> Client:
     from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
     from temporalio.contrib.opentelemetry import TracingInterceptor
 
+    tracing = TracingInterceptor()
+    tracing.text_map_propagator = TraceContextTextMapPropagator()
     address = os.environ.get("TEMPORAL_ADDRESS", "localhost:7233")
     while True:
         try:
             return await Client.connect(
                 address,
                 namespace=os.environ.get("TEMPORAL_NAMESPACE", "default"),
-                interceptors=[TracingInterceptor(propagator=TraceContextTextMapPropagator())],
+                interceptors=[tracing],
             )
         except Exception as exc:
             log.warning("Temporal at %s is not reachable yet: %s", address, exc)

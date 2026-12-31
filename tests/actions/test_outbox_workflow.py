@@ -38,10 +38,14 @@ async def _relay():
     async with await WorkflowEnvironment.start_local(
         dev_server_existing_path=shutil.which("temporal"), identity="recorder"
     ) as env:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("TEMPORAL_ADDRESS", env.client.service_client.config.target_host)
+            patch.delenv("TEMPORAL_NAMESPACE", raising=False)
+            client = await asyncio.wait_for(running._connect(), timeout=10)
         queue = f"emails-{uuid.uuid4().hex[:8]}"
-        starter = running.Starter(env.client, queue)
+        starter = running.Starter(client, queue)
         with ThreadPoolExecutor(relay_settings.SENDERS) as threads:
-            async with running.email_worker(env.client, threads, queue):
+            async with running.email_worker(client, threads, queue):
                 yield starter
 
 
