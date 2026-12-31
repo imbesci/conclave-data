@@ -18,7 +18,6 @@ from tests.test_data_plane import body, call, text
 def test_docs_chunk_text_splits_single_newline_blocks_with_overlap():
     from docs_mcp.embed import chunk_text
 
-    # 1. Single-newline PDF/Excel page > max_chars MUST split into <= max_chars chunks with overlap!
     lines = [f"Row {i:03d} | Northwind Logistics | Facility TLB | Amount ${i * 10}M" for i in range(60)]
     big_single_nl = "\n".join(lines)
     chunks = chunk_text(big_single_nl, max_chars=400, overlap=80)
@@ -26,10 +25,11 @@ def test_docs_chunk_text_splits_single_newline_blocks_with_overlap():
     assert all(len(c) <= 400 for c in chunks)
     assert "Row 000" in chunks[0]
     assert "Row 059" in chunks[-1]
-    # Adjacent chunks carry overlapping context so cross-boundary facts are not severed.
-    assert any(chunks[i][-40:] in chunks[i + 1] or any(ln in chunks[i + 1] for ln in chunks[i].splitlines()[-2:]) for i in range(len(chunks) - 1))
+    assert any(
+        chunks[i][-40:] in chunks[i + 1] or any(ln in chunks[i + 1] for ln in chunks[i].splitlines()[-2:])
+        for i in range(len(chunks) - 1)
+    )
 
-    # 2. Short paragraph list preserves non-duplicating packing semantics.
     short = "\n\n".join(f"Paragraph {i}." for i in range(6))
     packed = chunk_text(short, max_chars=120)
     assert "".join(packed).count("Paragraph") == 6
@@ -37,7 +37,6 @@ def test_docs_chunk_text_splits_single_newline_blocks_with_overlap():
 
 async def test_store1_fts_indexes_sector_rating_book_desk(core, stack, new_task):
     t = new_task("personal_ana", "ana")
-    # Search by sector ("Transport") and book ("HY-1") — previously omitted from record.tsv!
     by_sector = await call(core, stack, t, "store1.search", {"query": "Transport", "limit": 25})
     assert not by_sector.is_error
     items = body(by_sector)["items"]
@@ -51,11 +50,9 @@ async def test_store1_fts_indexes_sector_rating_book_desk(core, stack, new_task)
     assert any((i.get("data") or {}).get("book") == "HY-1" for i in body(by_book)["items"])
 
 
-async def test_crm_desk_shared_notes_in_division_and_acl_isolation(core, stack, new_task, tmp_path, monkeypatch):
-    # Write a temp CRM dataset with:
-    # - 125 shared private notes between ana & ben (tests pagination past old 100-row cap!)
-    # - 1 per-user ACL-only note for ana (MUST NEVER appear in div-credit!)
-    # - 1 desk-shared credit note (`groups: ["credit"]`) -> MUST appear in div-credit, NEVER in div-equities!
+async def test_crm_desk_shared_notes_in_division_and_acl_isolation(
+    core, stack, new_task, tmp_path, monkeypatch
+):
     notes = [
         {
             "id": f"crm-pad-{i:03d}",
@@ -100,7 +97,6 @@ async def test_crm_desk_shared_notes_in_division_and_acl_isolation(core, stack, 
     crm_file.write_text(json.dumps({"notes": notes}))
     monkeypatch.setenv("CRM_DATA", str(crm_file))
 
-    # 1. Shared private room (ana + ben) finds the 116th note past the old 100-row cap AND matches by client/date!
     s = stack["session"].url
     room = core.post(
         f"{s}/v1/spaces",
@@ -116,7 +112,6 @@ async def test_crm_desk_shared_notes_in_division_and_acl_isolation(core, stack, 
     by_client = await call(core, stack, t_priv, "crm.search", {"query": "Northwind", "limit": 10})
     assert "crm-shared-tail" in {n["id"] for n in body(by_client)["items"]}
 
-    # 2. Division space (div-credit) sees desk-shared credit note, NEVER sees per-user ACL-only note!
     t_div_cr = new_task("div-credit", "ana")
     div_res = await call(core, stack, t_div_cr, "crm.search", {"query": "", "limit": 20})
     assert not div_res.is_error
@@ -125,13 +120,11 @@ async def test_crm_desk_shared_notes_in_division_and_acl_isolation(core, stack, 
     assert "crm-ana-private-only" not in div_ids
     assert "CANARY-CRM-PRIVATE-ACL-ONLY" not in text(div_res)
 
-    # Direct crm.get in div-credit works for desk-shared credit note, denies ACL-only note!
     g_ok = await call(core, stack, t_div_cr, "crm.get", {"note_id": "crm-desk-credit-1"})
     assert not g_ok.is_error and "4.0x leverage target" in text(g_ok)
     g_no = await call(core, stack, t_div_cr, "crm.get", {"note_id": "crm-ana-private-only"})
     assert g_no.is_error
 
-    # 3. Another division space (equities) with crm.* enabled STILL does NOT see credit-group desk note!
     eq_div_sp = core.post(
         f"{s}/v1/spaces",
         json={
@@ -153,7 +146,6 @@ async def test_actions_dlp_and_relay_epoch_recheck_and_backoff(core, stack, new_
     s = stack["session"].url
     t = new_task("personal_ana", "ana")
 
-    # 1. Outbound DLP blocks AWS key / PEM private key directly on actions.email_send!
     dlp_res = await call(
         core,
         stack,
@@ -168,7 +160,6 @@ async def test_actions_dlp_and_relay_epoch_recheck_and_backoff(core, stack, new_
     assert dlp_res.is_error
     assert "dlp" in text(dlp_res).lower() or "blocked" in text(dlp_res).lower()
 
-    # 2. Queue a clean email, approve it, then cancel the task BEFORE relay -> relay marks 'blocked'!
     t_cancel = new_task("personal_ana", "ana")
     req_res = await call(
         core,
@@ -178,7 +169,9 @@ async def test_actions_dlp_and_relay_epoch_recheck_and_backoff(core, stack, new_
         {"to": ["ben"], "subject": "Will cancel", "body": "Clean summary"},
     )
     aid = body(req_res)["approval_id"]
-    core.post(f"{s}/v1/approvals/{aid}/decide", json={"principal_id": "ana", "allow": True}).raise_for_status()
+    core.post(
+        f"{s}/v1/approvals/{aid}/decide", json={"principal_id": "ana", "allow": True}
+    ).raise_for_status()
     queued = await call(
         core,
         stack,
@@ -187,7 +180,6 @@ async def test_actions_dlp_and_relay_epoch_recheck_and_backoff(core, stack, new_
         {"to": ["ben"], "subject": "Will cancel", "body": "Clean summary"},
     )
     outbox_id = body(queued)["outbox_id"]
-    # Cancel task before relay runs!
     core.post(f"{s}/v1/tasks/{t_cancel}/status", json={"status": "cancelled"}).raise_for_status()
     relay_once(os.environ["ACTIONS_URL"])
     with psycopg.connect(os.environ["ACTIONS_URL"]) as conn:
@@ -195,8 +187,6 @@ async def test_actions_dlp_and_relay_epoch_recheck_and_backoff(core, stack, new_
         assert row is not None and row[0] == "blocked"
         assert "cancelled" in (row[1] or "").lower()
 
-    # 3. Transient send error retries with exponential backoff (remains 'queued' with attempts=1 & next_attempt_at),
-    #    and gives up only after the retry window, not after a handful of tries.
     t_retry = new_task("personal_ana", "ana")
     req2 = await call(
         core,
@@ -206,7 +196,9 @@ async def test_actions_dlp_and_relay_epoch_recheck_and_backoff(core, stack, new_
         {"to": ["ben"], "subject": "Retry test", "body": "Normal text"},
     )
     aid2 = body(req2)["approval_id"]
-    core.post(f"{s}/v1/approvals/{aid2}/decide", json={"principal_id": "ana", "allow": True}).raise_for_status()
+    core.post(
+        f"{s}/v1/approvals/{aid2}/decide", json={"principal_id": "ana", "allow": True}
+    ).raise_for_status()
     queued2 = await call(
         core,
         stack,
@@ -230,10 +222,15 @@ async def test_actions_dlp_and_relay_epoch_recheck_and_backoff(core, stack, new_
         ).fetchone()
         assert r1[0] == "queued" and r1[1] == 1 and r1[2] is not None
         assert "temporary SMTP outage" in (r1[3] or "")
-        conn.execute("update outbox set attempts = 50, next_attempt_at = null where outbox_id = %s", (outbox_id2,))
+        conn.execute(
+            "update outbox set attempts = 50, next_attempt_at = null where outbox_id = %s", (outbox_id2,)
+        )
         conn.commit()
         relay_once(os.environ["ACTIONS_URL"])
-        assert conn.execute("select status from outbox where outbox_id = %s", (outbox_id2,)).fetchone()[0] == "queued"
+        assert (
+            conn.execute("select status from outbox where outbox_id = %s", (outbox_id2,)).fetchone()[0]
+            == "queued"
+        )
         conn.execute(
             "update outbox set next_attempt_at = null, first_failed_at = now() - make_interval(hours => %s) where outbox_id = %s",
             (int(RETRY_HOURS), outbox_id2),
@@ -241,5 +238,7 @@ async def test_actions_dlp_and_relay_epoch_recheck_and_backoff(core, stack, new_
         conn.commit()
     relay_once(os.environ["ACTIONS_URL"])
     with psycopg.connect(os.environ["ACTIONS_URL"]) as conn:
-        r2 = conn.execute("select status, attempts from outbox where outbox_id = %s", (outbox_id2,)).fetchone()
+        r2 = conn.execute(
+            "select status, attempts from outbox where outbox_id = %s", (outbox_id2,)
+        ).fetchone()
         assert r2[0] == "failed" and r2[1] == 52

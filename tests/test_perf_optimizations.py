@@ -15,7 +15,9 @@ import httpx
 from conclave_contracts import EpochInfo, SpaceKind, TaskTokenClaims
 
 
-def _fake_claims(tool: str, *, task_id: str = "task-1", space: str = "sp-1", epoch: int = 1) -> TaskTokenClaims:
+def _fake_claims(
+    tool: str, *, task_id: str = "task-1", space: str = "sp-1", epoch: int = 1
+) -> TaskTokenClaims:
     return TaskTokenClaims(
         sub=task_id,
         aud=f"https://mcp.conclave.test/{tool.split('.')[0]}",
@@ -54,15 +56,9 @@ def _fake_epoch(
     )
 
 
-# ---------------------------------------------------------------------------
-# 1. store1-mcp: single-scan combined SQL, pre-parsed numerics, migrations
-# ---------------------------------------------------------------------------
-
-
 def test_store1_build_combined_sql_single_scan_and_preparsed_numbers():
     from store1_mcp.query_engine import build_combined_sql, parse_spec
 
-    # Current table with multiple measures + weighted_avg + ratio + share_of_total + having + sort
     spec = parse_spec(
         {
             "kind": "exposure",
@@ -87,23 +83,24 @@ def test_store1_build_combined_sql_single_scan_and_preparsed_numbers():
     assert "json_agg(row_json order by _rn)" in combined
     assert "array_agg(distinct label_id)" in combined
     assert "json_build_object('records'" in combined
-    # Numeric JSONB regex extraction appears ONCE per field (in base), NOT repeated across sum/avg/wavg/median/missing!
     assert combined.count("jsonb_typeof(body->'exposure')") == 1
     assert combined.count("jsonb_typeof(body->'limit')") == 1
     assert 'sum("_num_exposure")' in combined
     assert '("_num_exposure") * ("_num_limit")' in combined
     assert "from enriched" in display
 
-    # as_of WITHOUT user filters pushes superseded_on directly into record_history scan
     asof_no_flt = parse_spec(
-        {"kind": "exposure", "as_of": "2026-06-30", "measures": [{"name": "exp", "op": "sum", "field": "exposure"}]}
+        {
+            "kind": "exposure",
+            "as_of": "2026-06-30",
+            "measures": [{"name": "exp", "op": "sum", "field": "exposure"}],
+        }
     )
     sql_asof, _, _ = build_combined_sql(asof_no_flt, [1])
     assert "base as materialized (" in sql_asof
     assert "superseded_on is null or superseded_on > %(as_of)s" in sql_asof
     assert "visible as" not in sql_asof
 
-    # as_of WITH user filters retains full visible/snap/taint materialization
     asof_flt = parse_spec(
         {
             "kind": "exposure",
@@ -117,7 +114,6 @@ def test_store1_build_combined_sql_single_scan_and_preparsed_numbers():
     assert "snap as materialized (" in sql_asof_flt
     assert "matched_first as (" in sql_asof_flt
 
-    # series_by materializes shared history CTEs
     series_spec = parse_spec(
         {
             "kind": "exposure",
@@ -132,7 +128,6 @@ def test_store1_build_combined_sql_single_scan_and_preparsed_numbers():
     assert "snap as materialized (" in sql_series
     assert "base as materialized (" in sql_series
 
-    # compare_to consolidates cur_taint + pri_taint + missing + compared rows in 1 query
     cmp_spec = parse_spec(
         {
             "kind": "exposure",
@@ -149,7 +144,6 @@ def test_store1_build_combined_sql_single_scan_and_preparsed_numbers():
     assert "select label_id from pri_taint" in sql_cmp
     assert "from cur_base union all select record_id" in sql_cmp
 
-    # count-only query skips missing aggregation work
     cnt_spec = parse_spec({"kind": "exposure", "measures": [{"name": "n", "op": "count"}]})
     sql_cnt, _, _ = build_combined_sql(cnt_spec, [1])
     assert "'{}'::json as missing_json" in sql_cnt
@@ -212,7 +206,6 @@ async def test_store1_execute_query_pipelines_and_handles_edge_cases():
     assert "Only the first 1 rows are shown" in res["plain_query"]
     assert "1 of 4 matching records has no usable exposure figure" in res["plain_query"]
 
-    # Numeric measure/ratio/change/share columns preserve float while count/count_distinct/row_count stay int.
     cmp_spec = parse_spec(
         {
             "kind": "exposure",
@@ -269,14 +262,15 @@ async def test_store1_execute_query_pipelines_and_handles_edge_cases():
     for icol in ("n_rec", "n_rec_prior", "row_count"):
         assert type(row0[icol]) is int, f"expected int for {icol}, got {type(row0[icol])}"
 
-    # Empty result & connection without .pipeline() (like RaceConn)
     class _NoPipeConn:
         def __init__(self):
             self.executed: list[str] = []
 
         async def execute(self, sql, params=None):
             self.executed.append(sql)
-            return _FakeCursor({"rows_json": [], "label_ids": [], "missing_json": {"records": 0, "exposure": 0}})
+            return _FakeCursor(
+                {"rows_json": [], "label_ids": [], "missing_json": {"records": 0, "exposure": 0}}
+            )
 
     np_conn = _NoPipeConn()
     empty_res = await execute_query(np_conn, spec, [1])
@@ -288,7 +282,11 @@ async def test_store1_execute_query_pipelines_and_handles_edge_cases():
 
 
 def test_store1_and_docs_new_migrations_present_and_well_formed():
-    s1_mig = resources.files("store1_mcp").joinpath("migrations/0008_query_indexes_and_crm_cursor_lease.sql").read_text()
+    s1_mig = (
+        resources.files("store1_mcp")
+        .joinpath("migrations/0008_query_indexes_and_crm_cursor_lease.sql")
+        .read_text()
+    )
     assert "on record (kind, label_id)" in s1_mig
     assert "on record_history (kind, label_id, as_of desc)" in s1_mig
     assert "on record_history (kind, as_of, superseded_on)" in s1_mig
@@ -301,11 +299,6 @@ def test_store1_and_docs_new_migrations_present_and_well_formed():
 
     docs_mig = resources.files("docs_mcp").joinpath("migrations/0006_document_label_index.sql").read_text()
     assert "on document (label_id)" in docs_mig
-
-
-# ---------------------------------------------------------------------------
-# 2. docs-mcp: concurrent guard+embed, combined set_config, O(C) export, Bedrock parallel embed
-# ---------------------------------------------------------------------------
 
 
 def test_docs_render_export_markdown_is_linear_and_ordered():
@@ -406,7 +399,6 @@ async def test_docs_search_checks_guard_before_embed_and_fails_closed(monkeypatc
     monkeypatch.setattr(docs_server, "to_pgvector", _counting_to_pgvec)
     monkeypatch.setattr(docs_server, "_vector_version", (0, 8))
 
-    # 1. Fail-closed when Guard refuses: NEVER calls emb.embed() or touches DB!
     monkeypatch.setattr(docs_server, "Guard", lambda *_a, **_kw: _SlowGuard(fail=True))
     srv_deny = docs_server.create(core=_FakeCore(), artifacts=object(), jwks={"keys": []})
     search_fn_deny = srv_deny._tool_manager.get_tool("search").fn
@@ -415,7 +407,6 @@ async def test_docs_search_checks_guard_before_embed_and_fails_closed(monkeypatc
     assert db_called is False
     assert events == ["guard_start", "guard_end"], f"embedder must NOT run when guard denies: {events}"
 
-    # 2. Succeeds strictly in order: guard.check completes BEFORE emb.embed, with single to_pgvector + pipeline!
     events.clear()
     to_pgvec_calls = 0
     monkeypatch.setattr(docs_server, "Guard", lambda *_a, **_kw: _SlowGuard(fail=False))
@@ -478,7 +469,6 @@ def test_bedrock_titan_embedder_parallel_order_and_singleton_client(monkeypatch)
     assert e1.embed([]) == []
     assert e1.embed(["chunk-99"]) == [[99.0]]
 
-    # On first chunk exception, unstarted pending futures are cancelled immediately.
     started_chunks: list[str] = []
 
     class _FailingClient:
@@ -498,12 +488,9 @@ def test_bedrock_titan_embedder_parallel_order_and_singleton_client(monkeypatch)
 
     with pytest.raises(RuntimeError, match="bedrock throttled"):
         e_fail.embed(["fail-0", *[f"later-{i}" for i in range(1, 20)]])
-    assert len(started_chunks) < 6, f"expected pending futures cancelled on first error, started {len(started_chunks)}"
-
-
-# ---------------------------------------------------------------------------
-# 3. crm-mcp & crm-mock: pooled CrmClient, parallel intern + conditional epoch, lease watcher, digest cache
-# ---------------------------------------------------------------------------
+    assert len(started_chunks) < 6, (
+        f"expected pending futures cancelled on first error, started {len(started_chunks)}"
+    )
 
 
 async def test_crm_client_reuses_pooled_async_client_and_aclose():
@@ -571,15 +558,21 @@ async def test_crm_parallel_label_interning_dedup_and_conditional_epoch_refresh(
 
         async def check(self, _tool: str):
             ep = await self.core.epoch("sp-1", 1, max_age=0)
-            return type("Call", (), {"claims": _fake_claims("crm.search"), "epoch": ep, "permitted": ep.permitted_label_ids})()
+            return type(
+                "Call",
+                (),
+                {"claims": _fake_claims("crm.search"), "epoch": ep, "permitted": ep.permitted_label_ids},
+            )()
 
-    # 20 notes across only 4 distinct valid ACLs + 1 malformed + 1 rejected by policy-svc
     notes = [
-        {"id": f"n-{i}", "title": f"T{i}", "body": f"B{i}", "acl": ["ana", f"u{i % 4}"]}
-        for i in range(20)
+        {"id": f"n-{i}", "title": f"T{i}", "body": f"B{i}", "acl": ["ana", f"u{i % 4}"]} for i in range(20)
     ]
-    notes.append({"id": "bad-malformed", "title": "Bad", "body": "X", "acl": ["ana"], "excluded_groups": "not-a-list"})
-    notes.append({"id": "bad-rejected", "title": "Rej", "body": "X", "acl": ["ana"], "excluded_groups": ["bad-group"]})
+    notes.append(
+        {"id": "bad-malformed", "title": "Bad", "body": "X", "acl": ["ana"], "excluded_groups": "not-a-list"}
+    )
+    notes.append(
+        {"id": "bad-rejected", "title": "Rej", "body": "X", "acl": ["ana"], "excluded_groups": ["bad-group"]}
+    )
 
     class _FakeCrm:
         async def search_shared(self, _users, _q):
@@ -589,24 +582,22 @@ async def test_crm_parallel_label_interning_dedup_and_conditional_epoch_refresh(
     srv = crm_server.create(core=_FakeCore(), crm=_FakeCrm(), jwks={"keys": []})
     search_fn = srv._tool_manager.get_tool("search").fn
 
-    # Cold call: deduplicates 20 notes -> 4 valid + 1 rejected = 5 intern calls concurrently, refreshes epoch once!
     res1 = await search_fn(query="", limit=50)
     assert res1.is_error is False
     items1 = json.loads(res1.content[0].text)["items"]
     assert len(items1) == 20
     assert len(intern_calls) == 5
     assert max_active >= 2
-    assert epoch_calls == 2  # 1 in Guard.check + 1 refresh because new labels were interned
+    assert epoch_calls == 2
 
-    # Warm call: 0 intern calls -> skips redundant epoch refresh!
-    notes.pop()  # remove bad-rejected so all remaining valid notes are cached
+    notes.pop()
     intern_calls.clear()
     epoch_calls = 0
     res2 = await search_fn(query="", limit=50)
     assert res2.is_error is False
     assert len(json.loads(res2.content[0].text)["items"]) == 20
     assert intern_calls == []
-    assert epoch_calls == 1  # ONLY Guard.check! ZERO redundant epoch refresh!
+    assert epoch_calls == 1
 
 
 async def test_crm_change_watcher_never_holds_db_across_http(monkeypatch, caplog):
@@ -654,7 +645,9 @@ async def test_crm_change_watcher_never_holds_db_across_http(monkeypatch, caplog
                 if lease_blocked:
                     return _FakeCur(None, rowcount=0)
                 cursor_state["lease_owner"] = params[0]
-                return _FakeCur({"seen": dict(cursor_state["seen"]), "initialized": cursor_state["initialized"]})
+                return _FakeCur(
+                    {"seen": dict(cursor_state["seen"]), "initialized": cursor_state["initialized"]}
+                )
             if "set lease_until =" in s and "set lease_owner = null" not in s:
                 renew_count += 1
                 timeline.append("lease_renewed")
@@ -701,47 +694,47 @@ async def test_crm_change_watcher_never_holds_db_across_http(monkeypatch, caplog
 
     monkeypatch.setattr(crm_changes, "connect", _fake_connect)
 
-    # 1. Changed note: DB opens/closes for lease, HTTP runs outside DB, event carries deterministic idempotency_key.
     w = crm_changes.CrmChangeWatcher(
         _FakeCore(), _FakeCrm([{"id": "n1", "digest": "new", "acl": ["ana"]}]), db_url="postgresql://fake/db"
     )
     assert await w.poll() == 1
     assert timeline == [
-        "db_open", "db_close",
-        "http_list_changes", "http_intern_label", "http_emit_events",
-        "db_open", "cursor_updated_seen", "db_close",
+        "db_open",
+        "db_close",
+        "http_list_changes",
+        "http_intern_label",
+        "http_emit_events",
+        "db_open",
+        "cursor_updated_seen",
+        "db_close",
     ]
     assert cursor_state["lease_owner"] is None
     assert emitted_batches[0][0]["idempotency_key"] == "crm:crm-mcp:0:n1:new"
 
-    # 2. Idle poll: does NOT rewrite `seen` JSONB!
     timeline.clear()
     assert await w.poll() == 0
     assert "cursor_updated_seen" not in timeline
     assert "lease_released_only" in timeline
 
-    # 3. Phase 3 lease-loss detection logs a warning when rowcount == 0.
     phase3_rowcount = 0
     with caplog.at_level(logging.WARNING, logger="conclave.crm.changes"):
         assert await w.poll() == 0
     assert any("lease lost before phase 3 commit" in rec.message for rec in caplog.records)
     phase3_rowcount = 1
 
-    # 4. Background lease renewal runs during long Phase 2 and cancels cleanly before Phase 3.
     w_short = crm_changes.CrmChangeWatcher(
         _FakeCore(),
         _FakeCrm([{"id": "n1", "digest": "new", "acl": ["ana"]}]),
         db_url="postgresql://fake/db",
         lease_seconds=5.0,
     )
-    w_short.lease_seconds = 1.0  # interval = max(1.0, 0.5) = 1.0s
+    w_short.lease_seconds = 1.0
     renew_count = 0
     slow_http = True
     assert await w_short.poll() == 0
     slow_http = False
     assert renew_count >= 1
 
-    # 5. Contended lease: returns 0 immediately without calling CRM!
     timeline.clear()
     lease_blocked = True
     assert await w.poll() == 0
@@ -775,21 +768,14 @@ def test_crm_mock_caches_sha256_digests_until_file_changes(tmp_path, monkeypatch
     assert r1.status_code == 200 and hash_calls == 1
     d1 = r1.json()["notes"][0]["digest"]
 
-    # Second poll on unchanged file does ZERO SHA-256 hashing!
     r2 = client.get("/api/changes", headers=hdrs)
     assert r2.status_code == 200 and hash_calls == 1
     assert r2.json()["notes"][0]["digest"] == d1
 
-    # Modifying the file invalidates cache and recomputes digest!
     crm_file.write_text(json.dumps({"notes": [{"id": "n1", "body": "v2 updated", "acl": ["ana"]}]}))
     r3 = client.get("/api/changes", headers=hdrs)
     assert r3.status_code == 200 and hash_calls == 2
     assert r3.json()["notes"][0]["digest"] != d1
-
-
-# ---------------------------------------------------------------------------
-# 4. actions-mcp & actions-relay: parallel recipients, pooled DB/HTTP, SES singleton, lock-free attend
-# ---------------------------------------------------------------------------
 
 
 async def test_actions_gated_parallelizes_recipients_and_reuses_warm_runtime_config(monkeypatch):
@@ -837,7 +823,6 @@ async def test_actions_gated_parallelizes_recipients_and_reuses_warm_runtime_con
             self.core = core
 
         async def check(self, _tool: str):
-            # Mimics Guard.check() for server="actions": max_age=0.0!
             await self.core.runtime_config(max_age=0.0)
             return type("Call", (), {"claims": _fake_claims("actions.email_send")})()
 
@@ -852,13 +837,11 @@ async def test_actions_gated_parallelizes_recipients_and_reuses_warm_runtime_con
     assert res.is_error is False
     assert max_active_principals >= 4
     assert elapsed < 0.16, f"expected parallel principal+label_set checks (<0.16s), took {elapsed:.3f}s"
-    assert cfg_fetches == 1  # ONLY Guard.check(max_age=0.0)! gated() reused warm snapshot!
+    assert cfg_fetches == 1
 
-    # Unknown recipient still fails before approval
     bad = await send_fn(to=["u1", "ghost"], subject="Hi", body="Body")
     assert bad.is_error is True and "unknown recipients: ghost" in bad.content[0].text
 
-    # runtime_config failure in gated() fails closed instead of silently clearing export_deny_regex.
     import pytest
 
     async def _broken_cfg(max_age: float = 2.0):
@@ -875,7 +858,6 @@ def test_relay_pooling_ses_singleton_and_parallel_reverify(monkeypatch):
     import boto3
     from actions_mcp import relay
 
-    # 1. Persistent pooled httpx.Client & clean close_resources()
     relay.close_resources()
     c1 = relay._http_client()
     c2 = relay._http_client()
@@ -883,7 +865,6 @@ def test_relay_pooling_ses_singleton_and_parallel_reverify(monkeypatch):
     relay.close_resources()
     assert c1.is_closed is True
 
-    # 2. Singleton boto3 sesv2 client (reused while factory unchanged, refreshed if monkeypatched)
     created = 0
 
     def _ses_factory(name: str, *, config):
@@ -898,7 +879,6 @@ def test_relay_pooling_ses_singleton_and_parallel_reverify(monkeypatch):
     s2 = relay._ses_client()
     assert s1 is s2 and created == 1
 
-    # 3. _pool_for uses min_size=1, max_size=4, timeout=5, check_connection, and _IamSyncConnection when CONCLAVE_STORE_IAM=1
     pool_inits: list[dict[str, Any]] = []
 
     class _FakePool:
@@ -929,7 +909,6 @@ def test_relay_pooling_ses_singleton_and_parallel_reverify(monkeypatch):
     relay.close_resources()
     assert p1.closed is True
 
-    # 3b. _record uses fresh connect_sync() directly on its final retry attempt!
     import psycopg
 
     attempts_used: list[str] = []
@@ -964,7 +943,6 @@ def test_relay_pooling_ses_singleton_and_parallel_reverify(monkeypatch):
         relay._record("postgresql://fake/actions", "out_1", status="sent")
     assert attempts_used == ["pool", "pool", "fresh"]
 
-    # 4. _reverify_send_allowed runs task, epoch, send-check, flow-check IN PARALLEL!
     monkeypatch.setenv("CONCLAVE_SESSION_URL", "http://session.test")
     monkeypatch.setenv("CONCLAVE_POLICY_URL", "http://policy.test")
     lock = threading.Lock()
@@ -979,7 +957,9 @@ def test_relay_pooling_ses_singleton_and_parallel_reverify(monkeypatch):
         try:
             time.sleep(0.05)
             if "/v1/tasks/" in url:
-                return httpx.Response(200, json={"status": "running", "epoch": 1}, request=httpx.Request("GET", url))
+                return httpx.Response(
+                    200, json={"status": "running", "epoch": 1}, request=httpx.Request("GET", url)
+                )
             if "/epochs/" in url:
                 return httpx.Response(200, json={"end_reason": None}, request=httpx.Request("GET", url))
             if "/send-check" in url:
@@ -1096,14 +1076,17 @@ def test_relay_attend_releases_db_lock_before_http_and_guards_payload_mutation(m
     step = relay.attend("out_1", "postgresql://fake/actions")
     assert step == relay.Step("sent", None)
     assert events == [
-        "db_enter", "db_exit",
-        "http_cfg", "http_reverify",
-        "db_enter", "db_claim_sending", "db_commit", "db_exit",
+        "db_enter",
+        "db_exit",
+        "http_cfg",
+        "http_reverify",
+        "db_enter",
+        "db_claim_sending",
+        "db_commit",
+        "db_exit",
         "deliver:sending",
     ]
 
-    # Concurrent payload mutation between Phase 1 and Phase 3 aborts claim cleanly without sending,
-    # even when _reverify_send_allowed returned a block_reason against the stale payload!
     events.clear()
     row_state["status"] = "queued"
     delivered = []
@@ -1119,7 +1102,6 @@ def test_relay_attend_releases_db_lock_before_http_and_guards_payload_mutation(m
     assert delivered == []
     assert row_state["status"] == "queued"
 
-    # Phase 3 re-checks fresh next_attempt_at and defers if another relay pushed it into the future.
     from datetime import UTC, datetime, timedelta
 
     row_state["status"] = "queued"
@@ -1199,7 +1181,6 @@ def test_crm_change_watcher_includes_cursor_version_in_idempotency_key():
     """M-E: cursor_version changes across polls so A->B->A edits get distinct keys while crash retries share one."""
     from crm_mcp.changes import CrmChangeWatcher
 
-    # Verify the SQL and key format in CrmChangeWatcher source + behavior with a fake DB
     class _FakeCur:
         def __init__(self, row=None):
             self._row = row
@@ -1249,7 +1230,9 @@ def test_crm_change_watcher_includes_cursor_version_in_idempotency_key():
 
     class _FakeCrm:
         async def list_changes(self):
-            return [{"id": "n1", "digest": next(digests), "acl": ["ana"], "groups": [], "excluded_groups": []}]
+            return [
+                {"id": "n1", "digest": next(digests), "acl": ["ana"], "groups": [], "excluded_groups": []}
+            ]
 
     import crm_mcp.changes as changes_mod
 
@@ -1258,13 +1241,13 @@ def test_crm_change_watcher_includes_cursor_version_in_idempotency_key():
     async def _fake_connect(*_a, **_kw):
         return _FakeConn()
 
-    changes_mod.connect = _fake_connect  # type: ignore[assignment]
+    changes_mod.connect = _fake_connect
     try:
         watcher = CrmChangeWatcher(_FakeCore(), _FakeCrm(), db_url="postgresql://fake/db")
-        assert asyncio.run(watcher.poll()) == 1  # A -> B at cursor_version 1
-        assert asyncio.run(watcher.poll()) == 1  # B -> A at cursor_version 2
+        assert asyncio.run(watcher.poll()) == 1
+        assert asyncio.run(watcher.poll()) == 1
     finally:
-        changes_mod.connect = orig_connect  # type: ignore[assignment]
+        changes_mod.connect = orig_connect
 
     assert len(emitted) == 2
     assert emitted[0]["idempotency_key"] == "crm:crm-mcp:1:n1:digB"

@@ -133,7 +133,10 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             ).fetchall()
         return await labeled_result(call, core, SERVER, [_item(r, query=query.strip()) for r in rows])
 
-    @server.tool(name="get", description="Read one warehouse record by its id, such as one that is cited. Search returns whole records already.")
+    @server.tool(
+        name="get",
+        description="Read one warehouse record by its id, such as one that is cited. Search returns whole records already.",
+    )
     async def get(record_id: str) -> CallToolResult:
         try:
             call = await guard.check("get")
@@ -147,7 +150,6 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
                 )
             ).fetchone()
         if not row:
-            # Same answer whether the record is missing or hidden: the store never confirms what it withholds.
             return text_result(
                 json.dumps(
                     {
@@ -210,14 +212,15 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             ).fetchall()
         contributing = sorted({lid for r in rows for lid in r["label_ids"]})
         groups = [
-            {"group": r["grp"],
-             "total": float(r["total"]) if isinstance(r["total"], Decimal) else r["total"], "count": r["n"],
-             # Records of the group whose figure isn't a number: counted, but not in the total.
-             **({"missing": r["missing"]} if r["missing"] else {}),
-             "label_ids": r["label_ids"]}
+            {
+                "group": r["grp"],
+                "total": float(r["total"]) if isinstance(r["total"], Decimal) else r["total"],
+                "count": r["n"],
+                **({"missing": r["missing"]} if r["missing"] else {}),
+                "label_ids": r["label_ids"],
+            }
             for r in rows
         ]
-        # Each group row lists its own labels; the result as a whole carries every contributing label.
         agg_ref = f"agg:{kind}:{sum_field}:by:{group_by}"
         agg_ev = {
             "kind": "sql_aggregate",
@@ -364,20 +367,44 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
         writer.writerow([_csv_cell(col) for col in ("record_id", "kind", "title", *fields)])
         for r in rows:
             writer.writerow(
-                [_csv_cell(v) for v in (r["record_id"], r["kind"], r["title"], *(r["body"].get(f, "") for f in fields))]
+                [
+                    _csv_cell(v)
+                    for v in (r["record_id"], r["kind"], r["title"], *(r["body"].get(f, "") for f in fields))
+                ]
             )
         data = buf.getvalue().encode()
         label_ids = sorted({r["label_id"] for r in rows})
         uri = await artifacts.put(call.claims.space, call.claims.epoch, name, data)
         artifact_id = await core.create_artifact(
-            space_id=call.claims.space, epoch=call.claims.epoch, task_id=call.claims.task_id,
-            label_ids=label_ids, uri=uri, kind="csv", name=name, size_bytes=len(data),
+            space_id=call.claims.space,
+            epoch=call.claims.epoch,
+            task_id=call.claims.task_id,
+            label_ids=label_ids,
+            uri=uri,
+            kind="csv",
+            name=name,
+            size_bytes=len(data),
         )
         return await labeled_result(
-            call, core, SERVER, [], extra_label_ids=label_ids, artifact_ids=[artifact_id],
+            call,
+            core,
+            SERVER,
+            [],
+            extra_label_ids=label_ids,
+            artifact_ids=[artifact_id],
             summary=f"exported {len(rows)} rows to {artifact_id}"
-            + (" (more records match; only the first 5,000 are in the file, so narrow the search for the rest)" if more else ""),
-            payload=[{"artifact_id": artifact_id, "rows": len(rows), "columns": ["record_id", "kind", "title", *fields]}],
+            + (
+                " (more records match; only the first 5,000 are in the file, so narrow the search for the rest)"
+                if more
+                else ""
+            ),
+            payload=[
+                {
+                    "artifact_id": artifact_id,
+                    "rows": len(rows),
+                    "columns": ["record_id", "kind", "title", *fields],
+                }
+            ],
         )
 
     return server

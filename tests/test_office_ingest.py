@@ -106,9 +106,9 @@ def _sample_pptx() -> bytes:
                 '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
                 'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree>'
                 '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
-                '<p:grpSpPr/>'
+                "<p:grpSpPr/>"
                 '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
-                f'<p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{body}</a:t></a:r></a:p></p:txBody></p:sp>'
+                f"<p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{body}</a:t></a:r></a:p></p:txBody></p:sp>"
                 "</p:spTree></p:cSld></p:sld>",
             )
     return buf.getvalue()
@@ -123,7 +123,6 @@ def test_extract_word_excel_and_powerpoint_with_extend_hq():
     excel_pages = extract_office_pages(_sample_xlsx(), "model.xlsx")
     assert len(excel_pages) == 1 and excel_pages[0][0] == 1
     assert "Worksheet: Exposures" in excel_pages[0][1]
-    # DukeSheets calculated =SUM(B2:B3) => 15!
     assert "Net Exposure | 15" in excel_pages[0][1]
 
     ppt_pages = extract_office_pages(_sample_pptx(), "deck.pptx")
@@ -133,18 +132,20 @@ def test_extract_word_excel_and_powerpoint_with_extend_hq():
 
 
 def test_ingest_excludes_deleted_word_revisions_and_hidden_excel_sheets_and_rows():
-    # Word document containing a tracked deletion (<w:del>) that must NOT leak into search index!
     buf = io.BytesIO()
-    with zipfile.ZipFile(io.BytesIO(_sample_docx()), "r") as zin, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
+    with (
+        zipfile.ZipFile(io.BytesIO(_sample_docx()), "r") as zin,
+        zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout,
+    ):
         for item in zin.infolist():
             raw = zin.read(item.filename)
             if item.filename == "word/document.xml":
                 raw = (
                     b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
                     b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
-                    b'<w:p><w:r><w:t>Approved public sentence.</w:t></w:r>'
+                    b"<w:p><w:r><w:t>Approved public sentence.</w:t></w:r>"
                     b'<w:del w:id="1" w:author="Ana" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>DELETED-DRAFT-SECRET</w:delText></w:r></w:del>'
-                    b'</w:p></w:body></w:document>'
+                    b"</w:p></w:body></w:document>"
                 )
             zout.writestr(item, raw)
     word_pages = extract_office_pages(buf.getvalue(), "redlined.docx")
@@ -152,16 +153,17 @@ def test_ingest_excludes_deleted_word_revisions_and_hidden_excel_sheets_and_rows
     assert "Approved public sentence." in joined_word
     assert "DELETED-DRAFT-SECRET" not in joined_word
 
-    # Excel workbook with a hidden sheet and a hidden row — neither should be indexed!
     xl_base = _sample_xlsx()
     xl_buf = io.BytesIO()
-    with zipfile.ZipFile(io.BytesIO(xl_base), "r") as zin, zipfile.ZipFile(xl_buf, "w", zipfile.ZIP_DEFLATED) as zout:
+    with (
+        zipfile.ZipFile(io.BytesIO(xl_base), "r") as zin,
+        zipfile.ZipFile(xl_buf, "w", zipfile.ZIP_DEFLATED) as zout,
+    ):
         for item in zin.infolist():
             raw = zin.read(item.filename)
             if item.filename == "xl/worksheets/sheet1.xml":
                 raw = raw.replace(b'<row r="3">', b'<row r="3" hidden="1">')
             zout.writestr(item, raw)
-    # Also add a hidden worksheet via duke_sheets + XML visibility="hidden"
     wb2 = duke_sheets.Workbook.from_bytes(xl_buf.getvalue())
     h_idx = wb2.add_sheet("SecretScratch")
     hws = wb2.get_sheet(h_idx)
@@ -172,14 +174,19 @@ def test_ingest_excludes_deleted_word_revisions_and_hidden_excel_sheets_and_rows
         with open(p, "rb") as fh:
             raw_hidden = fh.read()
     xl_buf2 = io.BytesIO()
-    with zipfile.ZipFile(io.BytesIO(raw_hidden), "r") as zin, zipfile.ZipFile(xl_buf2, "w", zipfile.ZIP_DEFLATED) as zout:
+    with (
+        zipfile.ZipFile(io.BytesIO(raw_hidden), "r") as zin,
+        zipfile.ZipFile(xl_buf2, "w", zipfile.ZIP_DEFLATED) as zout,
+    ):
         for item in zin.infolist():
             raw = zin.read(item.filename)
             if item.filename == "xl/workbook.xml":
                 raw = raw.replace(b'name="SecretScratch"', b'name="SecretScratch" state="hidden"')
             elif item.filename == "xl/worksheets/sheet1.xml":
                 raw = raw.replace(b'<row r="3">', b'<row r="3" hidden="1">')
-                raw = raw.replace(b"<sheetData>", b'<cols><col min="2" max="2" width="12" hidden="1"/></cols><sheetData>')
+                raw = raw.replace(
+                    b"<sheetData>", b'<cols><col min="2" max="2" width="12" hidden="1"/></cols><sheetData>'
+                )
             zout.writestr(item, raw)
     xl_pages = extract_office_pages(xl_buf2.getvalue(), "hidden.xlsx")
     joined_xl = "\n".join(t for _, t in xl_pages)
@@ -192,7 +199,10 @@ def test_ingest_excludes_deleted_word_revisions_and_hidden_excel_sheets_and_rows
 def test_ingest_excludes_hidden_powerpoint_slides():
     """Hidden PowerPoint slides (`show=\"0\"`) must not be indexed into docs-mcp."""
     ppt_buf = io.BytesIO()
-    with zipfile.ZipFile(io.BytesIO(_sample_pptx()), "r") as zin, zipfile.ZipFile(ppt_buf, "w", zipfile.ZIP_DEFLATED) as zout:
+    with (
+        zipfile.ZipFile(io.BytesIO(_sample_pptx()), "r") as zin,
+        zipfile.ZipFile(ppt_buf, "w", zipfile.ZIP_DEFLATED) as zout,
+    ):
         for item in zin.infolist():
             raw = zin.read(item.filename)
             if item.filename == "ppt/slides/slide2.xml":

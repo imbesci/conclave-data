@@ -23,10 +23,12 @@ from temporalio.client import WorkflowHistory
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer
 
-from tests.test_relay_delivery import _sender, outbox  # noqa: F401 - a fixture
+from tests.test_relay_delivery import _sender, outbox
 
 HISTORIES = Path(__file__).parent / "histories"
-needs_temporal = pytest.mark.skipif(not shutil.which("temporal"), reason="the temporal command is not installed")
+needs_temporal = pytest.mark.skipif(
+    not shutil.which("temporal"), reason="the temporal command is not installed"
+)
 
 
 @asynccontextmanager
@@ -52,11 +54,17 @@ async def _until(check, seconds: float = 20):
 
 
 @needs_temporal
-async def test_each_email_is_seen_through_and_none_holds_up_another(outbox, monkeypatch):  # noqa: F811
+async def test_each_email_is_seen_through_and_none_holds_up_another(outbox, monkeypatch):
     monkeypatch.setattr(relay, "_pause", lambda attempts: 0.3)
     told = []
     monkeypatch.setenv("CONCLAVE_SESSION_URL", "http://core.test")
-    monkeypatch.setattr(relay.httpx, "post", lambda url, **kw: told.append(kw["json"]) or relay.httpx.Response(200, request=relay.httpx.Request("POST", url)))
+    monkeypatch.setattr(
+        relay.httpx,
+        "post",
+        lambda url, **kw: (
+            told.append(kw["json"]) or relay.httpx.Response(200, request=relay.httpx.Request("POST", url))
+        ),
+    )
     stuck, late, refused, fine = outbox(), outbox(), outbox(), outbox()
     handed = []
 
@@ -72,15 +80,23 @@ async def test_each_email_is_seen_through_and_none_holds_up_another(outbox, monk
         await starter.round()
         monkeypatch.setattr(relay, "RECHECK_SECONDS", 0.0)
         last = outbox()
-        await starter.round()  # running workflows are left alone, and don't keep the row behind them from starting
+        await starter.round()
         await _until(lambda: outbox.row(last)["status"] == "sent")
-        await _until(lambda: outbox.row(late)["status"] == outbox.row(fine)["status"] == "sent" and outbox.row(refused)["reported_at"])
+        await _until(
+            lambda: (
+                outbox.row(late)["status"] == outbox.row(fine)["status"] == "sent"
+                and outbox.row(refused)["reported_at"]
+            )
+        )
         assert outbox.row(stuck)["status"] == "queued" and handed.count(stuck) >= 2
         assert (handed.count(late), handed.count(refused), handed.count(fine)) == (3, 1, 1)
         assert told == [{"status": "failed", "outbox_id": refused, "reason": relay.NOTE_REFUSED}]
 
         for oid in (stuck, late, fine):
-            assert len([w async for w in starter.client.list_workflows(f"WorkflowId = 'conclave-email-{oid}'")]) == 1
+            assert (
+                len([w async for w in starter.client.list_workflows(f"WorkflowId = 'conclave-email-{oid}'")])
+                == 1
+            )
 
         workflow = starter.client.get_workflow_handle(f"conclave-email-{late}")
         assert await workflow.result() == "sent"
@@ -93,7 +109,9 @@ async def test_each_email_is_seen_through_and_none_holds_up_another(outbox, monk
 
 
 @needs_temporal
-async def test_an_error_keeps_its_words_out_of_temporal_and_a_lost_workflow_is_started_again(outbox, monkeypatch):  # noqa: F811
+async def test_an_error_keeps_its_words_out_of_temporal_and_a_lost_workflow_is_started_again(
+    outbox, monkeypatch
+):
     oid = outbox()
     handed = _sender(monkeypatch)
     real, failures = relay.attend, iter([True])
@@ -104,13 +122,15 @@ async def test_an_error_keeps_its_words_out_of_temporal_and_a_lost_workflow_is_s
         return real(outbox_id, url)
 
     monkeypatch.setattr(relay, "attend", flaky)
-    monkeypatch.setattr(relay, "_is_frozen_for_tool", lambda cfg, tool: True)  # sending is switched off
+    monkeypatch.setattr(relay, "_is_frozen_for_tool", lambda cfg, tool: True)
     async with _relay() as starter:
         await starter.round()
         workflow = starter.client.get_workflow_handle(f"conclave-email-{oid}")
 
         async def looked() -> bool:
-            return any(e.HasField("timer_started_event_attributes") for e in (await workflow.fetch_history()).events)
+            return any(
+                e.HasField("timer_started_event_attributes") for e in (await workflow.fetch_history()).events
+            )
 
         for _ in range(200):
             if await looked():

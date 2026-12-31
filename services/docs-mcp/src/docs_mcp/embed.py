@@ -64,7 +64,9 @@ class HashingEmbedder:
 
 
 class BedrockTitanEmbedder:
-    def __init__(self, model_id: str = "amazon.titan-embed-text-v2:0", *, max_workers: int = _BEDROCK_MAX_WORKERS) -> None:
+    def __init__(
+        self, model_id: str = "amazon.titan-embed-text-v2:0", *, max_workers: int = _BEDROCK_MAX_WORKERS
+    ) -> None:
         self.model_id = model_id
         self.max_workers = max(1, max_workers)
         self.client = _bedrock_runtime_client()
@@ -95,7 +97,7 @@ class BedrockTitanEmbedder:
             pool.shutdown(wait=False, cancel_futures=True)
             raise
         pool.shutdown(wait=True)
-        return results  # type: ignore[return-value]
+        return results
 
 
 def embedder() -> Embedder:
@@ -113,7 +115,6 @@ def _split_long_block(block: str, max_chars: int, overlap: int) -> list[str]:
     if not lines:
         return []
 
-    # First ensure no individual line exceeds max_chars by breaking on word/char boundaries.
     pieces: list[str] = []
     for ln in lines:
         if len(ln) <= max_chars:

@@ -73,12 +73,16 @@ class CrmChangeWatcher:
             return None
         return ("user", (tuple(users_list), excluded))
 
-    async def _intern_spec(self, kind: str, key: tuple[tuple[str, ...], tuple[str, ...]], nid: str = "") -> int | None:
+    async def _intern_spec(
+        self, kind: str, key: tuple[tuple[str, ...], tuple[str, ...]], nid: str = ""
+    ) -> int | None:
         try:
             if kind == "group":
                 if key not in self._group_labels:
                     groups, excluded = key
-                    self._group_labels[key] = await self.core.intern_label(all_of=list(groups), none_of=list(excluded))
+                    self._group_labels[key] = await self.core.intern_label(
+                        all_of=list(groups), none_of=list(excluded)
+                    )
                 return self._group_labels[key]
             if key not in self._user_labels:
                 users, excluded = key
@@ -87,7 +91,6 @@ class CrmChangeWatcher:
                 )
             return self._user_labels[key]
         except httpx.HTTPStatusError as exc:
-            # P2-N13: A single note with unknown/rejected groups must not abort the poll or stall crm_change_cursor.
             if exc.response is not None and exc.response.status_code in (400, 422):
                 log.warning(
                     "skipping CRM change for note %s: policy-svc rejected label (%s)",
@@ -104,7 +107,9 @@ class CrmChangeWatcher:
         kind, key = spec
         return await self._intern_spec(kind, key, str(item.get("id") or ""))
 
-    async def _resolve_changed_labels(self, changed: list[tuple[dict[str, Any], str | None]]) -> list[tuple[dict[str, Any], str | None, int]]:
+    async def _resolve_changed_labels(
+        self, changed: list[tuple[dict[str, Any], str | None]]
+    ) -> list[tuple[dict[str, Any], str | None, int]]:
         """Deduplicate label specs across changed notes and intern uncached labels concurrently."""
         parsed: list[tuple[dict[str, Any], str | None, str, tuple[tuple[str, ...], tuple[str, ...]]]] = []
         missing: list[tuple[str, tuple[tuple[str, ...], tuple[str, ...]], str]] = []
@@ -159,7 +164,7 @@ class CrmChangeWatcher:
                         return
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:  # noqa: BLE001 - best-effort renewal; phase 3 verifies ownership
+            except Exception as exc:
                 log.warning("failed to renew crm_change_cursor lease for %s: %s", self.consumer, exc)
 
     async def _release_lease(self, db_url: str, token: str) -> None:
@@ -176,7 +181,7 @@ class CrmChangeWatcher:
                     """,
                     (self.consumer, token),
                 )
-        except Exception as exc:  # noqa: BLE001 - best-effort lease cleanup; lease also expires automatically
+        except Exception as exc:
             log.warning("failed to release crm_change_cursor lease for %s: %s", self.consumer, exc)
 
     async def poll(self) -> int:
@@ -189,7 +194,6 @@ class CrmChangeWatcher:
         db_url = self.db_url or state_url()
         token = uuid.uuid4().hex
 
-        # Phase 1: short atomic transaction to claim the cursor lease and read persisted state.
         async with (
             await connect(db_url, application_name="crm-change-watcher") as conn,
             conn.transaction(),
@@ -218,8 +222,6 @@ class CrmChangeWatcher:
         if not cur:
             return 0
 
-        # Phase 2: external HTTP calls with zero DB connections or locks held.
-        # Keep the lease alive in the background if CRM/policy calls run long; cancel before Phase 3.
         initialized = bool(cur["initialized"])
         seen: dict[str, str] = dict(cur["seen"] or {})
         cursor_version = int(cur.get("cursor_version") or 0)
@@ -240,8 +242,6 @@ class CrmChangeWatcher:
                 resolved = await self._resolve_changed_labels(changed) if changed else []
                 events = []
                 for it, prev, label_id in resolved:
-                    # Include cursor_version so A->B->A edits get distinct keys while crash/lease-loss retries deduplicate.
-                    # Hash long id+digest pairs so >115-char note IDs never truncate the digest.
                     raw_key = f"crm:{self.consumer}:{cursor_version}:{it['id']}:{it['digest']}"
                     if len(raw_key) > 200:
                         pair_hash = hashlib.sha256(f"{it['id']}:{it['digest']}".encode()).hexdigest()[:40]
@@ -254,7 +254,11 @@ class CrmChangeWatcher:
                             "ref_id": str(it["id"]),
                             "label_ids": [label_id],
                             "idempotency_key": idemp_key,
-                            "payload": {"store": "crm", "kind": "note", "op": "added" if prev is None else "changed"},
+                            "payload": {
+                                "store": "crm",
+                                "kind": "note",
+                                "op": "added" if prev is None else "changed",
+                            },
                         }
                     )
                 recorded = await self.core.emit_events(events) if events else 0
@@ -269,7 +273,6 @@ class CrmChangeWatcher:
             with contextlib.suppress(asyncio.CancelledError):
                 await renew_task
 
-        # Phase 3: short atomic transaction to advance the cursor (only if changed) and release the lease.
         async with (
             await connect(db_url, application_name="crm-change-watcher") as conn,
             conn.transaction(),

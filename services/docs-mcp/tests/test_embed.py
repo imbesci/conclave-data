@@ -17,7 +17,13 @@ def test_vectors_are_normalized_and_deterministic():
 
 def test_related_text_ranks_above_unrelated():
     e = HashingEmbedder()
-    q, near, far = e.embed(["Northwind leverage covenant", "Northwind net leverage 4.1x, covenant headroom 18%", "rates outlook for 2027"])
+    q, near, far = e.embed(
+        [
+            "Northwind leverage covenant",
+            "Northwind net leverage 4.1x, covenant headroom 18%",
+            "rates outlook for 2027",
+        ]
+    )
     assert cosine(q, near) > cosine(q, far)
 
 

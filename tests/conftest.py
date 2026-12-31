@@ -33,7 +33,9 @@ class Served:
     def __init__(self, app, name: str) -> None:
         self.port = _free_port()
         self.url = f"http://127.0.0.1:{self.port}"
-        self.server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=self.port, log_level="warning"))
+        self.server = uvicorn.Server(
+            uvicorn.Config(app, host="127.0.0.1", port=self.port, log_level="warning")
+        )
         self.thread = threading.Thread(target=self.server.run, name=name, daemon=True)
         self.thread.start()
         deadline = time.time() + 15
@@ -82,7 +84,11 @@ def stack():
     from policy_svc.app import app as policy_app
     from session_svc.app import app as session_app
 
-    served = {"session": Served(session_app, "session"), "policy": Served(policy_app, "policy"), "broker": Served(broker_app, "broker")}
+    served = {
+        "session": Served(session_app, "session"),
+        "policy": Served(policy_app, "policy"),
+        "broker": Served(broker_app, "broker"),
+    }
     os.environ.update(
         CONCLAVE_SESSION_URL=served["session"].url,
         CONCLAVE_POLICY_URL=served["policy"].url,
@@ -91,7 +97,16 @@ def stack():
 
     from conclave_seed import Targets, run
 
-    run(Targets(served["session"].url, served["policy"].url, BASE, f"{PREFIX}_store1", f"{PREFIX}_docs", f"{PREFIX}_actions"))
+    run(
+        Targets(
+            served["session"].url,
+            served["policy"].url,
+            BASE,
+            f"{PREFIX}_store1",
+            f"{PREFIX}_docs",
+            f"{PREFIX}_actions",
+        )
+    )
 
     from crm_mock.app import app as crm_mock_app
 
@@ -114,7 +129,9 @@ def stack():
 
 @pytest.fixture(scope="session")
 def core(stack) -> httpx.Client:
-    return httpx.Client(headers={"Authorization": f"Bearer {TOKEN}", "X-Conclave-Service": "tests"}, timeout=30)
+    return httpx.Client(
+        headers={"Authorization": f"Bearer {TOKEN}", "X-Conclave-Service": "tests"}, timeout=30
+    )
 
 
 @pytest.fixture(scope="session")
@@ -123,13 +140,18 @@ def agents(core, stack) -> None:
         "lead": ["store1.*", "docs.*", "crm.*", "actions.email_send"],
         "reader": ["store1.search", "docs.search"],
     }.items():
-        core.post(f"{stack['session'].url}/v1/agent-definitions", json={"role": role, "version": 1, "tools": tools}).raise_for_status()
+        core.post(
+            f"{stack['session'].url}/v1/agent-definitions", json={"role": role, "version": 1, "tools": tools}
+        ).raise_for_status()
 
 
 @pytest.fixture(scope="session")
 def new_task(core, stack, agents) -> Callable[..., str]:
     def make(space_id: str, requested_by: str, role: str = "lead") -> str:
-        r = core.post(f"{stack['session'].url}/v1/tasks", json={"space_id": space_id, "requested_by": requested_by, "agent_role": role})
+        r = core.post(
+            f"{stack['session'].url}/v1/tasks",
+            json={"space_id": space_id, "requested_by": requested_by, "agent_role": role},
+        )
         r.raise_for_status()
         return r.json()["task_id"]
 

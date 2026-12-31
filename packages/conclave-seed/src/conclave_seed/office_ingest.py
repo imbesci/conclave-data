@@ -57,9 +57,7 @@ def extract_powerpoint_slides(data: bytes, *, include_notes: bool = True) -> lis
     """Extract per-slide text, tables, and optional speaker notes from visible PowerPoint slides via Extend-HQ `extend_slides`."""
     bundle = extend_slides.parse_bundle(data, {"includeNotes": include_notes})
     hidden_indices = {
-        int(s.get("slideIndex", i))
-        for i, s in enumerate(bundle.get("slides") or [])
-        if s.get("hidden")
+        int(s.get("slideIndex", i)) for i, s in enumerate(bundle.get("slides") or []) if s.get("hidden")
     }
     by_slide: dict[int, list[str]] = {}
     for blk in bundle.get("blocks") or []:
@@ -76,7 +74,9 @@ def extract_powerpoint_slides(data: bytes, *, include_notes: bool = True) -> lis
     return [(slide_num, "\n".join(lines)) for slide_num, lines in sorted(by_slide.items()) if lines]
 
 
-def extract_excel_sheets(data: bytes, *, max_rows: int = 500, max_cols: int = 40) -> list[tuple[int | None, str]]:
+def extract_excel_sheets(
+    data: bytes, *, max_rows: int = 500, max_cols: int = 40
+) -> list[tuple[int | None, str]]:
     """Extract evaluated visible worksheets, rows, and columns from Excel via Extend-HQ `duke_sheets`."""
     wb = duke_sheets.Workbook.from_bytes(data)
     wb.calculate()
@@ -113,7 +113,9 @@ def extract_excel_sheets(data: bytes, *, max_rows: int = 500, max_cols: int = 40
     return out
 
 
-def extract_office_pages(path_or_bytes: Path | bytes, filename: str | None = None) -> list[tuple[int | None, str]]:
+def extract_office_pages(
+    path_or_bytes: Path | bytes, filename: str | None = None
+) -> list[tuple[int | None, str]]:
     """Dispatch any Office file to its Extend-HQ Rust extractor and return `(page_or_slide_or_sheet, text)` pairs."""
     if isinstance(path_or_bytes, Path):
         data = path_or_bytes.read_bytes()

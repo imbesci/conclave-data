@@ -35,7 +35,9 @@ async def _http_status(url: str, token: str | None) -> int:
     if token:
         headers["Authorization"] = f"Bearer {token}"
     async with httpx2.AsyncClient(timeout=30) as http:
-        r = await http.post(f"{url}/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        r = await http.post(
+            f"{url}/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        )
         return r.status_code
 
 
@@ -64,8 +66,16 @@ def text(result) -> str:
 
 @pytest.fixture(scope="module")
 def room(core, stack):
-    r = core.post(f"{stack['session'].url}/v1/spaces",
-                  json={"kind": "private", "name": "Northwind review", "created_by": "ana", "members": ["ben"], "space_id": "nw"})
+    r = core.post(
+        f"{stack['session'].url}/v1/spaces",
+        json={
+            "kind": "private",
+            "name": "Northwind review",
+            "created_by": "ana",
+            "members": ["ben"],
+            "space_id": "nw",
+        },
+    )
     r.raise_for_status()
     return r.json()
 
@@ -101,9 +111,14 @@ async def test_get_hides_withheld_records_like_missing_ones(core, stack, room, n
 
 async def test_aggregate_uses_only_permitted_rows(core, stack, room, new_task):
     task = new_task("nw", "ana")
-    agg = await call(core, stack, task, "store1.aggregate", {"kind": "position", "sum_field": "notional", "group_by": "issuer"})
+    agg = await call(
+        core,
+        stack,
+        task,
+        "store1.aggregate",
+        {"kind": "position", "sum_field": "notional", "group_by": "issuer"},
+    )
     groups = {g["group"]: g for g in body(agg)["items"]}
-    # Credit book only: 25m bonds - 10m CDS. The wealth client's 8m is excluded.
     assert groups["Northwind Logistics"]["total"] == 15_000_000
     assert "Meridian Foods" not in groups
     ledger = core.get(f"{stack['session'].url}/v1/tasks/{task}/label-set").json()["label_ids"]
@@ -112,7 +127,9 @@ async def test_aggregate_uses_only_permitted_rows(core, stack, room, new_task):
 
 async def test_docs_semantic_search_respects_labels(core, stack, room, new_task):
     task = new_task("nw", "ben")
-    found = await call(core, stack, task, "docs.search", {"query": "Northwind leverage covenant headroom", "k": 25})
+    found = await call(
+        core, stack, task, "docs.search", {"query": "Northwind leverage covenant headroom", "k": 25}
+    )
     docs = {i["doc_id"] for i in body(found)["items"]}
     assert "doc-northwind-review" in docs
     assert not docs & {"doc-falcon-board", "doc-harrow-review", "doc-eq-rotation"}
@@ -138,7 +155,10 @@ async def test_crm_keeps_only_notes_everyone_can_see(core, stack, room, new_task
 
 
 async def test_crm_notes_never_reach_division_spaces(core, stack, new_task):
-    core.post(f"{stack['session'].url}/v1/spaces/div-credit/members", json={"principal_id": "ana", "added_by": "ana"}).raise_for_status()
+    core.post(
+        f"{stack['session'].url}/v1/spaces/div-credit/members",
+        json={"principal_id": "ana", "added_by": "ana"},
+    ).raise_for_status()
     task = new_task("div-credit", "ana")
     found = await call(core, stack, task, "crm.search", {"query": "", "limit": 50})
     assert body(found)["items"] == [], "per-user ACLs can't be guaranteed for an audience declared by policy"
@@ -162,7 +182,9 @@ async def test_tokens_are_bound_to_one_server_and_one_tool(core, stack, room, ne
 
 async def test_export_creates_labeled_artifact(core, stack, room, new_task):
     task = new_task("nw", "ana")
-    out = await call(core, stack, task, "store1.export", {"query": "", "kind": "exposure", "name": "exposures.csv"})
+    out = await call(
+        core, stack, task, "store1.export", {"query": "", "kind": "exposure", "name": "exposures.csv"}
+    )
     [artifact_id] = meta(out)["artifact_ids"]
     art = core.get(f"{stack['session'].url}/v1/artifacts/{artifact_id}").json()
     assert art["space_id"] == "nw" and art["label_ids"]
@@ -173,25 +195,45 @@ async def test_export_creates_labeled_artifact(core, stack, room, new_task):
 
 
 async def test_revocation_stops_calls_at_once(core, stack, new_task):
-    core.post(f"{stack['session'].url}/v1/spaces",
-              json={"kind": "private", "name": "Revocation", "created_by": "ana", "members": ["ben"], "space_id": "rev"}).raise_for_status()
+    core.post(
+        f"{stack['session'].url}/v1/spaces",
+        json={
+            "kind": "private",
+            "name": "Revocation",
+            "created_by": "ana",
+            "members": ["ben"],
+            "space_id": "rev",
+        },
+    ).raise_for_status()
     task = new_task("rev", "ana")
     token = mint(core, stack, task, "store1.search")
     ok = await _mcp(stack["store1"].url, token, "search", {"query": "Harbor"})
     assert not ok.is_error
-    core.post(f"{stack['session'].url}/v1/entitlements/events",
-              json={"principal_id": "ben", "group_id": "credit", "op": "remove"}).raise_for_status()
+    core.post(
+        f"{stack['session'].url}/v1/entitlements/events",
+        json={"principal_id": "ben", "group_id": "credit", "op": "remove"},
+    ).raise_for_status()
     stopped = await _mcp(stack["store1"].url, token, "search", {"query": "Harbor"})
     assert stopped.is_error and "access changed" in text(stopped)
-    core.post(f"{stack['session'].url}/v1/entitlements/events",
-              json={"principal_id": "ben", "group_id": "credit", "op": "add"}).raise_for_status()
+    core.post(
+        f"{stack['session'].url}/v1/entitlements/events",
+        json={"principal_id": "ben", "group_id": "credit", "op": "add"},
+    ).raise_for_status()
 
 
 async def test_email_needs_flow_check_and_approval(core, stack, new_task):
     from actions_mcp.relay import relay_once
 
-    core.post(f"{stack['session'].url}/v1/spaces",
-              json={"kind": "private", "name": "Email", "created_by": "ana", "members": ["ben"], "space_id": "mail"}).raise_for_status()
+    core.post(
+        f"{stack['session'].url}/v1/spaces",
+        json={
+            "kind": "private",
+            "name": "Email",
+            "created_by": "ana",
+            "members": ["ben"],
+            "space_id": "mail",
+        },
+    ).raise_for_status()
     task = new_task("mail", "ben")
     await call(core, stack, task, "store1.search", {"query": "Northwind"})
     args = {"to": ["chloe"], "subject": "Northwind", "body": "Exposure summary attached."}
@@ -207,8 +249,18 @@ async def test_email_needs_flow_check_and_approval(core, stack, new_task):
     assert meta(again)["approval_id"] == approval_id, "the same call maps to the same approval"
 
     s = stack["session"].url
-    assert core.post(f"{s}/v1/approvals/{approval_id}/decide", json={"principal_id": "ana", "allow": True}).status_code == 403
-    assert core.post(f"{s}/v1/approvals/{approval_id}/decide", json={"principal_id": "ben", "allow": True}).json()["status"] == "approved"
+    assert (
+        core.post(
+            f"{s}/v1/approvals/{approval_id}/decide", json={"principal_id": "ana", "allow": True}
+        ).status_code
+        == 403
+    )
+    assert (
+        core.post(
+            f"{s}/v1/approvals/{approval_id}/decide", json={"principal_id": "ben", "allow": True}
+        ).json()["status"]
+        == "approved"
+    )
 
     sent = await call(core, stack, task, "actions.email_send", args)
     assert body_status(sent) == "queued"
@@ -226,10 +278,15 @@ async def test_any_of_dual_entitled_record_usable_in_shared_room(core, stack, ro
     ids = {i["id"] for i in body(found)["items"]}
     assert "note-dual-entitled" in ids
 
-    # Chloe holds neither deal-falcon nor wealth-clients, so in a room with Chloe it disappears.
     core.post(
         f"{stack['session'].url}/v1/spaces",
-        json={"kind": "private", "name": "With Chloe", "created_by": "ana", "members": ["ben", "chloe"], "space_id": "nw-chloe"},
+        json={
+            "kind": "private",
+            "name": "With Chloe",
+            "created_by": "ana",
+            "members": ["ben", "chloe"],
+            "space_id": "nw-chloe",
+        },
     ).raise_for_status()
     t2 = new_task("nw-chloe", "ana")
     found2 = await call(core, stack, t2, "store1.search", {"query": "regional banks", "limit": 20})
@@ -238,22 +295,33 @@ async def test_any_of_dual_entitled_record_usable_in_shared_room(core, stack, ro
 
 async def test_division_revocation_stops_existing_token_immediately(core, stack, new_task):
     """Revoking a user's division entitlement cancels their task and blocks their already-minted token at once."""
-    core.post(f"{stack['session'].url}/v1/spaces/div-credit/members", json={"principal_id": "ben", "added_by": "ben"}).raise_for_status()
+    core.post(
+        f"{stack['session'].url}/v1/spaces/div-credit/members",
+        json={"principal_id": "ben", "added_by": "ben"},
+    ).raise_for_status()
     task = new_task("div-credit", "ben")
     token = mint(core, stack, task, "store1.search")
     ok = await _mcp(stack["store1"].url, token, "search", {"query": "Harbor"})
     assert not ok.is_error
-    core.post(f"{stack['session'].url}/v1/entitlements/events", json={"principal_id": "ben", "group_id": "credit", "op": "remove"}).raise_for_status()
+    core.post(
+        f"{stack['session'].url}/v1/entitlements/events",
+        json={"principal_id": "ben", "group_id": "credit", "op": "remove"},
+    ).raise_for_status()
     stopped = await _mcp(stack["store1"].url, token, "search", {"query": "Harbor"})
     assert stopped.is_error and "stopped" in text(stopped)
-    core.post(f"{stack['session'].url}/v1/entitlements/events", json={"principal_id": "ben", "group_id": "credit", "op": "add"}).raise_for_status()
+    core.post(
+        f"{stack['session'].url}/v1/entitlements/events",
+        json={"principal_id": "ben", "group_id": "credit", "op": "add"},
+    ).raise_for_status()
 
 
 async def test_email_approval_includes_full_body_and_integrity_flag(core, stack, room, new_task):
     task = new_task("nw", "ben")
     await call(core, stack, task, "store1.search", {"query": "Northwind"})
     long_body = ("A" * 350) + " HIDDEN_TAIL_PAYLOAD"
-    first = await call(core, stack, task, "actions.email_send", {"to": ["ana"], "subject": "Full", "body": long_body})
+    first = await call(
+        core, stack, task, "actions.email_send", {"to": ["ana"], "subject": "Full", "body": long_body}
+    )
     apr_id = meta(first)["approval_id"]
     apr = core.get(f"{stack['session'].url}/v1/approvals/{apr_id}").json()
     assert apr["summary"]["body"] == long_body
@@ -270,7 +338,6 @@ async def test_kill_switch_blocks_already_minted_token_and_direct_actions_enforc
     from actions_mcp.relay import relay_once
 
     s = stack["session"].url
-    # 1. Mint an actions.email_send token BEFORE flipping actions_frozen -> live Guard still refuses it!
     t = new_task("nw", "ben")
     token = mint(core, stack, t, "actions.email_send")
     core.post(
@@ -278,7 +345,7 @@ async def test_kill_switch_blocks_already_minted_token_and_direct_actions_enforc
         json={"actor": "frank", "reason": "emergency freeze", "actions_frozen": True},
     ).raise_for_status()
     try:
-        await asyncio.sleep(2.2)  # let 2s runtime_config cache expire
+        await asyncio.sleep(2.2)
         blocked = await _mcp(
             stack["actions"].url, token, "email_send", {"to": ["ana"], "subject": "Hi", "body": "frozen"}
         )
@@ -292,7 +359,6 @@ async def test_kill_switch_blocks_already_minted_token_and_direct_actions_enforc
         ).raise_for_status()
         await asyncio.sleep(2.2)
 
-    # 2. Direct actions-mcp call enforces a declarative 2-stage policy server-side (cannot downgrade to 1-stage!).
     pol = core.post(
         f"{s}/v1/approval-policies",
         json={
@@ -311,7 +377,6 @@ async def test_kill_switch_blocks_already_minted_token_and_direct_actions_enforc
         )
         assert meta(res)["status"] == "approval_required"
         apr_id = meta(res)["approval_id"]
-        # Stage 1 (requester ben) keeps status='pending' for Stage 2 (elena)!
         st1 = core.post(
             f"{s}/v1/approvals/{apr_id}/decide", json={"principal_id": "ben", "allow": True}
         ).json()
@@ -332,12 +397,10 @@ async def test_relay_fails_closed_and_guard_enforces_live_connector_disablement(
     from actions_mcp.relay import _actions_frozen, relay_once
 
     s = stack["session"].url
-    # H6: Unset CONCLAVE_SESSION_URL MUST fail closed (pause relay, never drain)!
     monkeypatch.delenv("CONCLAVE_SESSION_URL", raising=False)
     assert _actions_frozen() is True
     assert relay_once(os.environ.get("ACTIONS_URL")) == 0
 
-    # H6: Disabling actions server/tool/connector pauses relay fail-closed!
     monkeypatch.setenv("CONCLAVE_SESSION_URL", s)
     assert _actions_frozen() is False
     core.post(
@@ -346,9 +409,7 @@ async def test_relay_fails_closed_and_guard_enforces_live_connector_disablement(
     ).raise_for_status()
     try:
         assert _actions_frozen() is True
-        # H7: Guard.check() immediately blocks already-minted actions token when connector is disabled!
         t = new_task("nw", "ben")
-        # Re-enable briefly to mint token, then disable connector and call with the already-minted token!
         core.post(
             f"{s}/v1/connectors",
             json={"actor": "frank", "server_id": "actions", "display_name": "Actions", "enabled": True},
@@ -373,30 +434,34 @@ async def test_data_tools_record_click_to_verify_evidence(core, stack, room, new
     s = stack["session"].url
     t = new_task("nw", "ben")
 
-    # 1. SQL row evidence (store1.search) + SQL aggregate evidence (store1.aggregate)
     exp = await call(core, stack, t, "store1.search", {"query": "Northwind"})
     assert not exp.is_error and body(exp)["items"]
     exp_ref = body(exp)["items"][0]["id"]
-    agg = await call(core, stack, t, "store1.aggregate", {"kind": "position", "sum_field": "notional", "group_by": "issuer"})
+    agg = await call(
+        core,
+        stack,
+        t,
+        "store1.aggregate",
+        {"kind": "position", "sum_field": "notional", "group_by": "issuer"},
+    )
     assert not agg.is_error
 
-    # 2. Document highlighted passage evidence (docs.search)
     docs_res = await call(core, stack, t, "docs.search", {"query": "Northwind covenant"})
     assert not docs_res.is_error and body(docs_res)["items"]
     doc_ref = body(docs_res)["items"][0]["id"]
 
-    # 3. CRM client note evidence (crm.search)
     crm_res = await call(core, stack, t, "crm.search", {"query": "Northwind"})
     assert not crm_res.is_error and body(crm_res)["items"]
     crm_ref = body(crm_res)["items"][0]["id"]
 
-    # Every tool recorded structured evidence retrievable live via /v1/citations/{server}/{object_ref}!
     c_sql = core.get(f"{s}/v1/citations/store1/{exp_ref}", params={"viewer": "ben", "task_id": t})
     assert c_sql.status_code == 200, c_sql.text
     assert c_sql.json()["kind"] == "sql_row"
     assert "Northwind" in c_sql.json()["evidence"]["fields"]["issuer"]
 
-    c_agg = core.get(f"{s}/v1/citations/store1/agg:position:notional:by:issuer", params={"viewer": "ben", "task_id": t})
+    c_agg = core.get(
+        f"{s}/v1/citations/store1/agg:position:notional:by:issuer", params={"viewer": "ben", "task_id": t}
+    )
     assert c_agg.status_code == 200, c_agg.text
     assert c_agg.json()["kind"] == "sql_aggregate"
     assert "label_id = ANY($permitted)" in c_agg.json()["evidence"]["sql"]
@@ -404,26 +469,35 @@ async def test_data_tools_record_click_to_verify_evidence(core, stack, room, new
 
     from urllib.parse import quote
 
-    c_doc = core.get(f"{s}/v1/citations/docs/{quote(doc_ref, safe='')}", params={"viewer": "ben", "task_id": t})
+    c_doc = core.get(
+        f"{s}/v1/citations/docs/{quote(doc_ref, safe='')}", params={"viewer": "ben", "task_id": t}
+    )
     assert c_doc.status_code == 200, c_doc.text
     assert c_doc.json()["kind"] == "passage"
-    assert "query" not in c_doc.json()["evidence"], "H2: agent-authored query must never be stored under lower label"
+    assert "query" not in c_doc.json()["evidence"], (
+        "H2: agent-authored query must never be stored under lower label"
+    )
     assert c_doc.json()["evidence"]["text"]
 
-    c_crm = core.get(f"{s}/v1/citations/crm/{quote(crm_ref, safe='')}", params={"viewer": "ben", "task_id": t})
+    c_crm = core.get(
+        f"{s}/v1/citations/crm/{quote(crm_ref, safe='')}", params={"viewer": "ben", "task_id": t}
+    )
     assert c_crm.status_code == 200, c_crm.text
     assert c_crm.json()["kind"] == "crm_note"
     assert "query" not in c_crm.json()["evidence"]
     assert c_crm.json()["evidence"]["text"]
 
-    # Outsider (chloe) cannot inspect any of the room's citations!
     assert (
-        core.get(f"{s}/v1/citations/docs/{quote(doc_ref, safe='')}", params={"viewer": "chloe", "task_id": t}).status_code
+        core.get(
+            f"{s}/v1/citations/docs/{quote(doc_ref, safe='')}", params={"viewer": "chloe", "task_id": t}
+        ).status_code
         == 404
     )
 
 
-async def test_seed_pdf_ingestion_page_citations_and_canary_isolation(core, stack, room, new_task, tmp_path, monkeypatch):
+async def test_seed_pdf_ingestion_page_citations_and_canary_isolation(
+    core, stack, room, new_task, tmp_path, monkeypatch
+):
     """Multi-page synthetic PDFs ingest with 1-indexed page numbers, surface page in Click-to-Verify citations,
     and obey exact RLS / any_of / canary isolation."""
     from urllib.parse import quote
@@ -433,23 +507,33 @@ async def test_seed_pdf_ingestion_page_citations_and_canary_isolation(core, stac
     s = stack["session"].url
     t = new_task("nw", "ben")
 
-    # 1. Authorized multi-page PDF search returns 1-indexed page numbers & Click-to-Verify evidence.page.
-    res = await call(core, stack, t, "docs.search", {"query": "Northwind IC memo covenant leverage revolver", "k": 25})
+    res = await call(
+        core, stack, t, "docs.search", {"query": "Northwind IC memo covenant leverage revolver", "k": 25}
+    )
     assert not res.is_error
     pdf_items = [i for i in body(res)["items"] if i["doc_id"] == "pdf-northwind-ic-memo"]
     assert pdf_items, "expected pdf-northwind-ic-memo chunks in shared credit room"
     assert all(isinstance(i.get("page"), int) and i["page"] >= 1 for i in pdf_items)
     assert not any(c in text(res) for c in CANARIES)
-    assert not ({i["doc_id"] for i in body(res)["items"]} & {"pdf-falcon-board-pack", "pdf-harrow-wealth-q4", "pdf-equities-q1-2027"})
+    assert not (
+        {i["doc_id"] for i in body(res)["items"]}
+        & {"pdf-falcon-board-pack", "pdf-harrow-wealth-q4", "pdf-equities-q1-2027"}
+    )
 
     pdf_ref = pdf_items[0]["id"]
-    c_pdf = core.get(f"{s}/v1/citations/docs/{quote(pdf_ref, safe='')}", params={"viewer": "ben", "task_id": t})
+    c_pdf = core.get(
+        f"{s}/v1/citations/docs/{quote(pdf_ref, safe='')}", params={"viewer": "ben", "task_id": t}
+    )
     assert c_pdf.status_code == 200, c_pdf.text
     assert c_pdf.json()["kind"] == "passage"
     assert c_pdf.json()["evidence"]["page"] == pdf_items[0]["page"]
-    assert core.get(f"{s}/v1/citations/docs/{quote(pdf_ref, safe='')}", params={"viewer": "chloe", "task_id": t}).status_code == 404
+    assert (
+        core.get(
+            f"{s}/v1/citations/docs/{quote(pdf_ref, safe='')}", params={"viewer": "chloe", "task_id": t}
+        ).status_code
+        == 404
+    )
 
-    # 2. docs.read on a 3-page PDF exposes pages == 3 and content from all 3 pages.
     full = await call(core, stack, t, "docs.read", {"doc_id": "pdf-northwind-ic-memo"})
     assert not full.is_error
     doc_item = body(full)["items"][0]
@@ -460,7 +544,6 @@ async def test_seed_pdf_ingestion_page_citations_and_canary_isolation(core, stac
         and "Page 3 of 3" in doc_item["text"]
     )
 
-    # 3. Withheld PDFs return error in shared room, but are readable in their respective personal spaces.
     for blocked_id in ("pdf-falcon-board-pack", "pdf-harrow-wealth-q4", "pdf-equities-q1-2027"):
         r_blk = await call(core, stack, t, "docs.read", {"doc_id": blocked_id})
         assert r_blk.is_error, f"{blocked_id} must be withheld from Ana+Ben room"
@@ -475,24 +558,33 @@ async def test_seed_pdf_ingestion_page_citations_and_canary_isolation(core, stac
     assert not harrow_pdf.is_error and "CANARY-WEALTH-4410" in text(harrow_pdf)
     assert (await call(core, stack, t_ben, "docs.read", {"doc_id": "pdf-falcon-board-pack"})).is_error
 
-    # 4. any_of dual-entitled PDF works in Ana+Ben and disappears when Chloe joins.
     dual_ok = await call(core, stack, t, "docs.read", {"doc_id": "pdf-regional-banks-dual"})
     assert not dual_ok.is_error and body(dual_ok)["items"][0]["pages"] == 2
     core.post(
         f"{s}/v1/spaces",
-        json={"kind": "private", "name": "PDF With Chloe", "created_by": "ana", "members": ["ben", "chloe"], "space_id": "nw-pdf-chloe"},
+        json={
+            "kind": "private",
+            "name": "PDF With Chloe",
+            "created_by": "ana",
+            "members": ["ben", "chloe"],
+            "space_id": "nw-pdf-chloe",
+        },
     ).raise_for_status()
     t_chloe = new_task("nw-pdf-chloe", "ana")
     assert (await call(core, stack, t_chloe, "docs.read", {"doc_id": "pdf-regional-banks-dual"})).is_error
 
-    # 5. EKS seed auth & RDS password-URL detection helpers.
     tok_file = tmp_path / "sa-token"
     tok_file.write_text("k8s-projected-jwt-test\n")
     monkeypatch.setenv("CONCLAVE_SERVICE_AUTH", "k8s")
     monkeypatch.setenv("CONCLAVE_PROJECTED_TOKEN", str(tok_file))
     assert _headers()["Authorization"] == "Bearer k8s-projected-jwt-test"
-    assert Targets("http://s", "http://p", "postgresql://conclave_admin:s3cr3t@rds:5432").has_admin_password() is True
-    assert Targets("http://s", "http://p", "postgresql://postgres@localhost:5432").has_admin_password() is False
+    assert (
+        Targets("http://s", "http://p", "postgresql://conclave_admin:s3cr3t@rds:5432").has_admin_password()
+        is True
+    )
+    assert (
+        Targets("http://s", "http://p", "postgresql://postgres@localhost:5432").has_admin_password() is False
+    )
 
 
 async def test_seed_office_docs_end_to_end_and_rls(core, stack, room, new_task, tmp_path, monkeypatch):
@@ -547,7 +639,6 @@ async def test_seed_office_docs_end_to_end_and_rls(core, stack, room, new_task, 
         ingested = seed_docs(t_cfg, cli)
     assert ingested == 3
 
-    # Shared credit room (Ana + Ben): sees credit DOCX & XLSX, NEVER sees restricted deal-falcon PPTX!
     t_room = new_task("nw", "ben")
     doc_read = await call(core, stack, t_room, "docs.read", {"doc_id": "off-credit-docx"})
     assert not doc_read.is_error and "4.25x" in text(doc_read)
@@ -556,7 +647,6 @@ async def test_seed_office_docs_end_to_end_and_rls(core, stack, room, new_task, 
     forb_ppt = await call(core, stack, t_room, "docs.read", {"doc_id": "off-falcon-pptx"})
     assert forb_ppt.is_error
 
-    # Ana's personal space (entitled to deal-falcon): sees the PPTX with 2 slides!
     t_ana = new_task("personal_ana", "ana")
     ok_ppt = await call(core, stack, t_ana, "docs.read", {"doc_id": "off-falcon-pptx"})
     assert not ok_ppt.is_error and body(ok_ppt)["items"][0]["pages"] == 2

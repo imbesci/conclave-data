@@ -11,7 +11,9 @@ from crm_mcp.server import CrmClient
 from tests.test_data_plane import body, call, text
 
 
-async def test_crm_participants_pushdown_scales_past_2500_solo_notes(core, stack, new_task, tmp_path, monkeypatch):
+async def test_crm_participants_pushdown_scales_past_2500_solo_notes(
+    core, stack, new_task, tmp_path, monkeypatch
+):
     """Shared notes buried past MAX_SCAN_PER_PARTICIPANT solo notes are found via server-side pushdown."""
     notes = [
         {
@@ -56,17 +58,14 @@ async def test_crm_participants_pushdown_scales_past_2500_solo_notes(core, stack
     ).json()["space_id"]
     t_priv = new_task(room, "ana")
 
-    # 1. Server-side intersection pushdown finds shared-deep-2506 past 2,505 solo notes!
     res = await call(core, stack, t_priv, "crm.search", {"query": "", "limit": 20})
     assert not res.is_error
     ids = {n["id"] for n in body(res)["items"]}
     assert "shared-deep-2506" in ids
     assert "solo-0000" not in ids
-    # 2. Note with excluded_groups=["deal-falcon"] is blocked because ana holds deal-falcon!
     assert "excluded-group-note" not in ids
     assert "CANARY-EXCLUDED-DEAL-FALCON" not in text(res)
 
-    # 3. Direct crm.get pushdown finds shared-deep-2506, hides solo note & excluded_groups note!
     got_ok = await call(core, stack, t_priv, "crm.get", {"note_id": "shared-deep-2506"})
     assert not got_ok.is_error and "Deep Target LLC terms" in text(got_ok)
     got_solo = await call(core, stack, t_priv, "crm.get", {"note_id": "solo-0000"})
@@ -89,8 +88,9 @@ async def test_crm_obo_fallback_flags_truncation_instead_of_silently_dropping(mo
             {"id": f"n-{offset + i}", "title": f"N{offset + i}", "body": "b", "acl": ["ana", "ben"]}
             for i in range(2)
         ]
-        # Pretend there are 10 notes total (> MAX_SCAN_PER_PARTICIPANT=4)
-        return httpx.Response(200, json={"notes": batch if user else [], "total": 10, "has_more": (offset + 2) < 10})
+        return httpx.Response(
+            200, json={"notes": batch if user else [], "total": 10, "has_more": (offset + 2) < 10}
+        )
 
     client = CrmClient(base="http://mock-crm.local", key="k", transport=httpx.MockTransport(handler))
     notes, truncated = await client.search_shared(["ana", "ben"], "")
@@ -112,7 +112,12 @@ async def test_crm_drops_unacld_and_malformed_excluded_notes_and_preserves_comma
                     "has_more": False,
                     "notes": [
                         {"id": "no-acl", "title": "Leak", "body": "CANARY-NO-ACL"},
-                        {"id": "valid-comma", "title": "Safe", "body": "Comma ok", "acl": ["doe,jane", "ben"]},
+                        {
+                            "id": "valid-comma",
+                            "title": "Safe",
+                            "body": "Comma ok",
+                            "acl": ["doe,jane", "ben"],
+                        },
                     ],
                 },
             )
@@ -124,7 +129,6 @@ async def test_crm_drops_unacld_and_malformed_excluded_notes_and_preserves_comma
     assert seen_participants == [["ben", "doe,jane"]]
     assert [n["id"] for n in notes] == ["valid-comma"]
 
-    # Clean group validation drops non-list / invalid excluded_groups
     assert crm_server._clean_group_list("deal-falcon") is None
     assert crm_server._clean_group_list(["bad group with spaces"]) is None
     assert crm_server._clean_group_list(["deal-falcon"]) == ["deal-falcon"]
@@ -142,10 +146,10 @@ async def test_crm_change_watcher_skips_bad_notes_without_stalling_cursor():
                 raise httpx.HTTPStatusError("400", request=req, response=resp)
             return 42
 
-    w = CrmChangeWatcher(core=_FakeCore(), crm=None)  # type: ignore[arg-type]
-    # String instead of list -> skipped cleanly (None), no crash!
+    w = CrmChangeWatcher(core=_FakeCore(), crm=None)
     assert await w._label_for({"id": "bad_str", "acl": ["ana"], "excluded_groups": "deal-falcon"}) is None
-    # Policy-svc 400 on unknown excluded_groups -> skipped cleanly (None), no crash!
     assert await w._label_for({"id": "bad_unk", "acl": ["ana"], "excluded_groups": ["unknown_grp"]}) is None
-    # Valid note still resolves to label 42!
-    assert await w._label_for({"id": "good_note", "acl": ["ana", "ben"], "excluded_groups": ["deal-falcon"]}) == 42
+    assert (
+        await w._label_for({"id": "good_note", "acl": ["ana", "ben"], "excluded_groups": ["deal-falcon"]})
+        == 42
+    )

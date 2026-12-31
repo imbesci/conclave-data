@@ -53,8 +53,8 @@ from .server import digest, load_artifact_bytes, outbox_url, scan_attachment_byt
 
 try:
     from psycopg_pool import ConnectionPool
-except ImportError:  # pragma: no cover - psycopg-pool is installed in all Conclave runtimes
-    ConnectionPool = None  # type: ignore[assignment,misc]
+except ImportError:
+    ConnectionPool = None
 
 log = logging.getLogger("actions-relay")
 
@@ -79,7 +79,7 @@ class _IamSyncConnection(psycopg.Connection):
     """Supplies a cached RDS IAM auth token whenever the pool opens a fresh physical connection."""
 
     @classmethod
-    def connect(cls, conninfo: str = "", **kwargs: Any):  # type: ignore[override]
+    def connect(cls, conninfo: str = "", **kwargs: Any):
         iam = _iam_kwargs(conninfo)
         try:
             return super().connect(conninfo, **{**kwargs, **iam})
@@ -148,7 +148,6 @@ def _http_client() -> httpx.Client:
         client = _HTTP_CLIENT
         if client is not None and not client.is_closed:
             return client
-        # Expire idle keep-alive sockets before uvicorn's 5s default to avoid stale-socket retries.
         limits = httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=4.0)
         client = httpx.Client(timeout=5.0, limits=limits)
         _HTTP_CLIENT = client
@@ -192,7 +191,6 @@ def _ses_client() -> Any:
         cached = _SES_CLIENT
         if cached is not None and cached[0] is factory:
             return cached[1]
-        # One try per call: the library's own retries could send twice after a lost answer.
         client = factory(
             "sesv2",
             config=Config(connect_timeout=10, read_timeout=30, retries={"total_max_attempts": 1}),
@@ -226,19 +224,17 @@ atexit.register(close_resources)
 
 RETRY_HOURS = float(os.environ.get("CONCLAVE_RELAY_RETRY_HOURS", "24"))
 MAX_PAUSE_SECONDS = 300
-SENDING_MINUTES = 5  # far longer than one send may take; a row still "sending" after this was interrupted
-MAX_REPORTS = 180  # about a week of hourly tries to tell core
-FROZEN_PAUSE = 15.0  # while sending is switched off, or core can't say whether it is
-BUSY_PAUSE = 5.0  # another relay has the row
-SENDERS = 8  # emails looked after at the same time
-RECHECK_SECONDS = 60.0  # how often a row whose workflow was started is checked again
+SENDING_MINUTES = 5
+MAX_REPORTS = 180
+FROZEN_PAUSE = 15.0
+BUSY_PAUSE = 5.0
+SENDERS = 8
+RECHECK_SECONDS = 60.0
 TASK_QUEUE = "conclave-actions"
 
 NOTE_REFUSED = "The mail service refused this email, so it was not sent."
 NOTE_GAVE_UP = "This email could not be sent for too long, so it was not sent."
-NOTE_UNCONFIRMED = (
-    "Sending was interrupted, so this email may or may not have gone out. Check with the recipients before sending it again."
-)
+NOTE_UNCONFIRMED = "Sending was interrupted, so this email may or may not have gone out. Check with the recipients before sending it again."
 _KIND_TO_TOOL = {"email": "actions.email_send", "teams": "actions.teams_send"}
 
 
@@ -266,7 +262,7 @@ def _fetch_runtime_config() -> dict | None:
         r = _http_get(f"{session_url}/v1/config/runtime", headers=_relay_headers(), timeout=5)
         r.raise_for_status()
         return r.json()
-    except Exception:  # noqa: BLE001 - fail-closed
+    except Exception:
         return None
 
 
@@ -308,9 +304,15 @@ def _reverify_send_allowed(row: dict, cfg: dict) -> str | None:
     if dlp_err:
         return dlp_err
 
-    # H8: Forbid mixed Teams target + binding_id and re-verify channel binding in core before sending.
-    is_teams_binding = row.get("kind") == "teams" and isinstance(payload, dict) and bool(payload.get("binding_id"))
-    if row.get("kind") == "teams" and isinstance(payload, dict) and payload.get("target") and payload.get("binding_id"):
+    is_teams_binding = (
+        row.get("kind") == "teams" and isinstance(payload, dict) and bool(payload.get("binding_id"))
+    )
+    if (
+        row.get("kind") == "teams"
+        and isinstance(payload, dict)
+        and payload.get("target")
+        and payload.get("binding_id")
+    ):
         return "blocked: Teams message cannot specify both target and binding_id"
     if is_teams_binding:
         if not session_url or not row.get("space_id"):
@@ -328,14 +330,15 @@ def _reverify_send_allowed(row: dict, cfg: dict) -> str | None:
         if br.status_code == 403:
             try:
                 detail = br.json().get("detail") or "Teams channel bridge egress denied"
-            except (ValueError, AttributeError):  # not JSON, or not an object
+            except (ValueError, AttributeError):
                 detail = "Teams channel bridge egress denied"
             return f"blocked: {detail}"
         if br.status_code != 200:
             return "blocked: Teams channel binding is no longer valid or enabled for this room"
 
-    # H7: Re-verify every email attachment: live access, SHA-256 against approved digest, DLP scan, and labels.
-    attachments = payload.get("attachments") if (isinstance(payload, dict) and row.get("kind") == "email") else None
+    attachments = (
+        payload.get("attachments") if (isinstance(payload, dict) and row.get("kind") == "email") else None
+    )
     att_label_ids: list[int] = []
     if attachments:
         if not session_url or not row.get("task_id"):
@@ -362,7 +365,7 @@ def _reverify_send_allowed(row: dict, cfg: dict) -> str | None:
             art = art_r.json()
             try:
                 att_bytes = load_artifact_bytes(art)
-            except Exception:  # noqa: BLE001 - from a disk or a bucket: not sent, whatever went wrong
+            except Exception:
                 return f"blocked: attachment {aid} bytes are unavailable"
             actual_sha = hashlib.sha256(att_bytes).hexdigest()
             expected_sha = approved_digests.get(str(aid))
@@ -378,7 +381,13 @@ def _reverify_send_allowed(row: dict, cfg: dict) -> str | None:
 
     effective_labels = sorted({*(int(x) for x in (row.get("label_ids") or [])), *att_label_ids})
     recipients = payload.get("to") if isinstance(payload, dict) else None
-    if recipients is None and row.get("kind") == "teams" and isinstance(payload, dict) and payload.get("target") and not payload.get("binding_id"):
+    if (
+        recipients is None
+        and row.get("kind") == "teams"
+        and isinstance(payload, dict)
+        and payload.get("target")
+        and not payload.get("binding_id")
+    ):
         recipients = [str(payload["target"])]
     need_task = bool(session_url and row.get("task_id"))
     ep_num = row.get("epoch")
@@ -448,10 +457,7 @@ def _reverify_send_allowed(row: dict, cfg: dict) -> str | None:
             epoch_info_row = tasks["epoch"].result()
             if epoch_info_row.get("end_reason") == "revocation":
                 return "blocked: originating epoch ended by an entitlement revocation"
-        elif (
-            task.get("epoch") is not None
-            and row.get("space_id")
-        ):
+        elif task.get("epoch") is not None and row.get("space_id"):
             epoch_info_row = _get_epoch(task["epoch"])
             if epoch_info_row.get("end_reason") == "revocation":
                 return "blocked: originating epoch ended by an entitlement revocation"
@@ -466,7 +472,6 @@ def _reverify_send_allowed(row: dict, cfg: dict) -> str | None:
     if "flow" in tasks and not tasks["flow"].result():
         return "blocked: recipients are no longer permitted to receive this work"
 
-    # H8: Re-check live flow against ALL current room participants for Teams channel bindings!
     if is_teams_binding:
         if not policy_url or not epoch_info_row:
             return "blocked: cannot verify room readership for Teams channel binding"
@@ -498,7 +503,6 @@ def _send_ses(row: dict) -> None:
         raise NotAccepted("email subject cannot contain newline characters")
     to_addrs = [f"{u}@{domain}" for u in p["to"]]
     client = _ses_client()
-    # H7: When attachments are present, build a raw MIME email with the SHA-256-verified bytes.
     if p.get("attachments"):
         verified = row.get("_verified_attachments")
         if not verified or len(verified) != len(p["attachments"]):
@@ -512,7 +516,9 @@ def _send_ses(row: dict) -> None:
             for att in verified:
                 ctype, _ = mimetypes.guess_type(att["name"])
                 maintype, _, subtype = (ctype or "application/octet-stream").partition("/")
-                msg.add_attachment(att["bytes"], maintype=maintype, subtype=subtype or "octet-stream", filename=att["name"])
+                msg.add_attachment(
+                    att["bytes"], maintype=maintype, subtype=subtype or "octet-stream", filename=att["name"]
+                )
             raw_bytes = msg.as_bytes()
         except ValueError as exc:
             raise NotAccepted(f"invalid email header or MIME payload: {exc}") from exc
@@ -529,7 +535,7 @@ def _send_ses(row: dict) -> None:
         if exc.response.get("Error", {}).get("Code") in ("MessageRejected", "BadRequestException"):
             raise NotAccepted(str(exc)) from exc
         raise
-    except HTTPClientError as exc:  # no answer in time, or the connection closed; failing to connect is another error
+    except HTTPClientError as exc:
         raise MaybeSent(str(exc)) from exc
 
 
@@ -570,7 +576,7 @@ def _send_teams_production(row: dict) -> None:
 
 class Step(NamedTuple):
     status: str
-    again_in: float | None  # seconds until the row needs somebody again; None when it is finished
+    again_in: float | None
 
 
 def _pause(attempts: int) -> float:
@@ -628,15 +634,19 @@ def _deliver(url: str, row: dict) -> Step:
     except NotAccepted as exc:
         _record(url, oid, status="failed", error=str(exc)[:500], note=NOTE_REFUSED)
         return Step("failed", 0)
-    except Exception as exc:  # noqa: BLE001 - it did not go out: try again later, for a day
+    except Exception as exc:
         if _given_up(row):
             _record(url, oid, status="failed", error=str(exc)[:500], note=NOTE_GAVE_UP)
             return Step("failed", 0)
         pause = _pause(row["attempts"])
         _record(
-            url, oid, status="queued", error=str(exc)[:500],
-            next_attempt_at=_at(pause), first_failed_at=row["first_failed_at"] or datetime.now(UTC),
-        )  # fmt: skip
+            url,
+            oid,
+            status="queued",
+            error=str(exc)[:500],
+            next_attempt_at=_at(pause),
+            first_failed_at=row["first_failed_at"] or datetime.now(UTC),
+        )
         return Step("queued", pause)
     _record(url, oid, status="sent", sent_at=datetime.now(UTC), error=None, note=None)
     return Step("sent", None)
@@ -660,7 +670,7 @@ def _report_unlocked(url: str, row: dict) -> Step:
             json={"status": row["status"], "outbox_id": row["outbox_id"], "reason": row["note"] or ""},
             timeout=5,
         ).raise_for_status()
-    except Exception as exc:  # noqa: BLE001 - keep it and tell core later
+    except Exception as exc:
         report_err = exc
 
     with _db_conn(url, application_name="actions-relay") as conn:
@@ -675,7 +685,12 @@ def _report_unlocked(url: str, row: dict) -> Step:
         if report_err is not None:
             tries = fresh["report_attempts"] + 1
             pause = float(min(3600, 30 * 2 ** min(tries, 7)))
-            log.warning("could not report outbox row %s (%s) to core: %s", row["outbox_id"], fresh["status"], report_err)
+            log.warning(
+                "could not report outbox row %s (%s) to core: %s",
+                row["outbox_id"],
+                fresh["status"],
+                report_err,
+            )
             conn.execute(
                 "update outbox set report_attempts = %s, report_next_at = %s where outbox_id = %s",
                 (tries, _at(pause), row["outbox_id"]),
@@ -699,9 +714,10 @@ def attend(outbox_id: str, url: str | None = None) -> Step:
     parent_carrier: dict[str, str] | None = None
     domain_fields: dict[str, object] = {"outbox_id": outbox_id}
 
-    # Phase 1: short DB transaction to inspect status (and handle local-only transitions).
     with _db_conn(url, application_name="actions-relay") as conn:
-        row = conn.execute("select * from outbox where outbox_id = %s for update skip locked", (outbox_id,)).fetchone()
+        row = conn.execute(
+            "select * from outbox where outbox_id = %s for update skip locked", (outbox_id,)
+        ).fetchone()
         if row is None:
             held = conn.execute("select status from outbox where outbox_id = %s", (outbox_id,)).fetchone()
             return Step(held["status"], BUSY_PAUSE) if held else Step("gone", None)
@@ -723,10 +739,13 @@ def attend(outbox_id: str, url: str | None = None) -> Step:
             return Step("unconfirmed", 0)
         if row["status"] not in ("queued", "failed", "blocked", "unconfirmed"):
             return Step(row["status"], None)
-        if row["status"] == "queued" and row["next_attempt_at"] and row["next_attempt_at"] > datetime.now(UTC):
+        if (
+            row["status"] == "queued"
+            and row["next_attempt_at"]
+            and row["next_attempt_at"] > datetime.now(UTC)
+        ):
             return Step("queued", _left(row["next_attempt_at"]))
 
-    # Phase 2: external HTTP calls with zero DB locks or transactions held.
     ctx_mgr = (
         start_span("outbox.attend", parent_carrier=parent_carrier, **domain_fields)
         if parent_carrier
@@ -744,10 +763,9 @@ def attend(outbox_id: str, url: str | None = None) -> Step:
         verify_err: Exception | None = None
         try:
             block_reason = _reverify_send_allowed(row, cfg)
-        except Exception as exc:  # noqa: BLE001 - core temporarily unreachable: pause/retry later, never send unverified
+        except Exception as exc:
             verify_err = exc
 
-        # Phase 3: short atomic DB transaction to commit block/deferral or claim ``sending``.
         with _db_conn(url, application_name="actions-relay") as conn:
             fresh = conn.execute(
                 "select * from outbox where outbox_id = %s for update skip locked", (outbox_id,)
@@ -760,7 +778,6 @@ def attend(outbox_id: str, url: str | None = None) -> Step:
             if fresh["next_attempt_at"] and fresh["next_attempt_at"] > datetime.now(UTC):
                 return Step("queued", _left(fresh["next_attempt_at"]))
             if fresh["payload"] != row["payload"] or fresh["label_ids"] != row["label_ids"]:
-                # Row changed concurrently while verifying: re-verify immediately against the latest payload/labels.
                 return Step("queued", 0)
             if verify_err is not None:
                 error = f"reverify deferred: {str(verify_err)[:400]}"
@@ -789,7 +806,7 @@ def attend(outbox_id: str, url: str | None = None) -> Step:
                      next_attempt_at = null where outbox_id = %s returning *""",
                 (outbox_id,),
             ).fetchone()
-            conn.commit()  # from here on no other relay, and no later run of this one, sends it again
+            conn.commit()
     if "_verified_attachments" in row:
         claimed["_verified_attachments"] = row["_verified_attachments"]
 
@@ -827,7 +844,7 @@ def relay_once(url: str | None = None) -> int:
     sent = 0
     for oid in open_rows(url):
         step = attend(oid, url)
-        if step.again_in == 0:  # it did not go out: core is told at once
+        if step.again_in == 0:
             attend(oid, url)
         sent += step.status == "sent"
     return sent
@@ -838,7 +855,6 @@ def attend_email(outbox_id: str) -> Step:
     try:
         return attend(outbox_id)
     except Exception as exc:
-        # The details stay in this log: Temporal keeps what an activity raises, and an error can quote the email.
         log.exception("outbox row %s could not be looked after; trying again", outbox_id)
         raise ApplicationError("the outbox row could not be looked after", type=type(exc).__name__) from None
 
@@ -883,7 +899,7 @@ class Starter:
         while True:
             try:
                 await self.round()
-            except Exception:  # the database or Temporal was away for a moment: carry on
+            except Exception:
                 log.exception("the relay could not finish a round; trying again")
             await asyncio.sleep(interval)
 
@@ -901,7 +917,7 @@ def email_worker(client: Client, threads: ThreadPoolExecutor, task_queue: str = 
         activities=[attend_email],
         activity_executor=threads,
         max_concurrent_activities=SENDERS,
-        graceful_shutdown_timeout=timedelta(seconds=25),  # a send under way may finish and be written down
+        graceful_shutdown_timeout=timedelta(seconds=25),
     )
 
 
@@ -917,17 +933,16 @@ async def _connect() -> Client:
                 namespace=os.environ.get("TEMPORAL_NAMESPACE", "default"),
                 interceptors=[TracingInterceptor(propagator=TraceContextTextMapPropagator())],
             )
-        except Exception as exc:  # noqa: BLE001 - it may start after us
+        except Exception as exc:
             log.warning("Temporal at %s is not reachable yet: %s", address, exc)
             await asyncio.sleep(2)
 
 
 async def serve(interval: float) -> None:
-    # Asked to stop: finish the sends under way, or their rows would end up "unconfirmed".
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
     client = await _connect()
     with ThreadPoolExecutor(max_workers=SENDERS, thread_name_prefix="email") as threads:
-        async with asyncio.TaskGroup() as tasks:  # if the worker fails for good, so does the process, and it is restarted
+        async with asyncio.TaskGroup() as tasks:
             tasks.create_task(email_worker(client, threads).run())
             tasks.create_task(Starter(client).run(interval))
 
@@ -938,7 +953,9 @@ def main() -> None:
     setup_telemetry("conclave-actions-relay")
     try:
         parser = argparse.ArgumentParser(description="Send queued Conclave actions")
-        parser.add_argument("--once", action="store_true", help="do what is due now and stop, without Temporal")
+        parser.add_argument(
+            "--once", action="store_true", help="do what is due now and stop, without Temporal"
+        )
         parser.add_argument("--interval", type=float, default=2.0, help="seconds between looks for new rows")
         args = parser.parse_args()
         if args.once:

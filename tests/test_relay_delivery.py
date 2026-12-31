@@ -41,7 +41,9 @@ def outbox(stack, monkeypatch):
             return oid
 
         add.url = url
-        add.set = lambda oid, assignment: conn.execute(f"update outbox set {assignment} where outbox_id = %s", (oid,))
+        add.set = lambda oid, assignment: conn.execute(
+            f"update outbox set {assignment} where outbox_id = %s", (oid,)
+        )
         add.row = lambda oid: conn.execute("select * from outbox where outbox_id = %s", (oid,)).fetchone()
         yield add
         conn.execute("delete from outbox where outbox_id = any(%s)", (ids,))
@@ -65,7 +67,7 @@ def _sender(monkeypatch, *outcomes):
 def test_a_mail_outage_is_waited_out(outbox, monkeypatch):
     oid = outbox()
     handed = _sender(monkeypatch, *[OSError("mail is down")] * 12)
-    for _ in range(12):  # five of these used to end it for good
+    for _ in range(12):
         assert relay.relay_once(outbox.url) == 0
         outbox.set(oid, "next_attempt_at = null")
     assert outbox.row(oid)["status"] == "queued"
@@ -102,7 +104,7 @@ def test_an_email_that_may_have_gone_out_is_never_sent_again(outbox, monkeypatch
     busy = outbox(status="'sending'", claimed_at="now()")
     relay.relay_once(outbox.url)
     assert outbox.row(crashed)["status"] == "unconfirmed" and "may or may not" in outbox.row(crashed)["note"]
-    assert outbox.row(busy)["status"] == "sending"  # another relay is at it
+    assert outbox.row(busy)["status"] == "sending"
     assert handed == [lost]
 
 
@@ -123,7 +125,6 @@ def test_the_row_is_claimed_before_the_mail_service_is_called(outbox, monkeypatc
     assert relay.relay_once(outbox.url) == 1
     assert seen == ["sending"] and outbox.row(oid)["status"] == "sent"
 
-    # The database stays away: the outcome can't be written, and the email still isn't sent a second time.
     second = outbox()
     seen.clear()
     failures = iter([True] * 9)
@@ -145,20 +146,26 @@ def test_a_refused_email_fails_at_once_and_core_is_told_until_it_listens(outbox,
 
     monkeypatch.setenv("CONCLAVE_SESSION_URL", "http://core.test")
     monkeypatch.setattr(relay.httpx, "post", post)
-    relay.relay_once(outbox.url)  # fails, and core is told at once
-    assert outbox.row(oid)["status"] == "failed" and len(calls) == 1  # a core that doesn't know this call yet
+    relay.relay_once(outbox.url)
+    assert outbox.row(oid)["status"] == "failed" and len(calls) == 1
     assert outbox.row(oid)["report_next_at"] and outbox.row(oid)["reported_at"] is None
-    assert relay.attend(oid, outbox.url).again_in > 50 and len(calls) == 1  # waits before asking again
+    assert relay.attend(oid, outbox.url).again_in > 50 and len(calls) == 1
     outbox.set(oid, "report_next_at = null")
     assert relay.attend(oid, outbox.url) == ("failed", None) == relay.attend(oid, outbox.url)
     assert oid not in relay.open_rows(outbox.url)
-    said = {"status": "failed", "outbox_id": oid, "reason": relay.NOTE_REFUSED}  # not the mail service's own words
+    said = {"status": "failed", "outbox_id": oid, "reason": relay.NOTE_REFUSED}
     assert calls == [(f"http://core.test/v1/approvals/apr_{oid}/delivery", said)] * 2
 
 
 @pytest.mark.parametrize(
     ("raised", "expected"),
-    [("read", relay.MaybeSent), ("closed", relay.MaybeSent), ("rejected", relay.NotAccepted), ("throttled", None), ("connect", None)],
+    [
+        ("read", relay.MaybeSent),
+        ("closed", relay.MaybeSent),
+        ("rejected", relay.NotAccepted),
+        ("throttled", None),
+        ("connect", None),
+    ],
 )
 def test_what_a_mail_service_error_means(monkeypatch, raised, expected):
     import boto3
@@ -169,7 +176,9 @@ def test_what_a_mail_service_error_means(monkeypatch, raised, expected):
         "closed": aws.ConnectionClosedError(endpoint_url="https://mail.test"),
         "connect": aws.ConnectTimeoutError(endpoint_url="https://mail.test"),
         "rejected": aws.ClientError({"Error": {"Code": "MessageRejected", "Message": "no"}}, "SendEmail"),
-        "throttled": aws.ClientError({"Error": {"Code": "TooManyRequestsException", "Message": "slow"}}, "SendEmail"),
+        "throttled": aws.ClientError(
+            {"Error": {"Code": "TooManyRequestsException", "Message": "slow"}}, "SendEmail"
+        ),
     }
     options = {}
 

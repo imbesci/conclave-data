@@ -31,7 +31,7 @@ def _seed_dir() -> Path:
 class Targets:
     session_url: str
     policy_url: str
-    admin_url: str  # server-level admin URL without a database, e.g. postgresql://postgres@localhost:5432
+    admin_url: str
     store1_db: str = "conclave_store1"
     docs_db: str = "conclave_docs"
     actions_db: str = "conclave_actions"
@@ -249,7 +249,6 @@ def seed_store1(t: Targets, client: httpx.Client) -> int:
                     label_id,
                 ),
             )
-        # Before the commit: if core can't be told, nothing is stored either, and the next run finds and reports it all.
         if events:
             _emit_events(client, t, events)
     return len(records)
@@ -340,7 +339,14 @@ def seed_docs(t: Targets, client: httpx.Client) -> int:
                 to_pgvector=to_pgvector,
             )
             if ev_kind:
-                events.append({"kind": ev_kind, "ref_id": meta["doc_id"], "label_ids": [label_id], "payload": {"store": "docs"}})
+                events.append(
+                    {
+                        "kind": ev_kind,
+                        "ref_id": meta["doc_id"],
+                        "label_ids": [label_id],
+                        "payload": {"store": "docs"},
+                    }
+                )
             count += 1
 
         for f in pdf_files:
@@ -366,7 +372,14 @@ def seed_docs(t: Targets, client: httpx.Client) -> int:
                 to_pgvector=to_pgvector,
             )
             if ev_kind:
-                events.append({"kind": ev_kind, "ref_id": meta["doc_id"], "label_ids": [label_id], "payload": {"store": "docs"}})
+                events.append(
+                    {
+                        "kind": ev_kind,
+                        "ref_id": meta["doc_id"],
+                        "label_ids": [label_id],
+                        "payload": {"store": "docs"},
+                    }
+                )
             count += 1
 
         for f in office_files:
@@ -392,10 +405,16 @@ def seed_docs(t: Targets, client: httpx.Client) -> int:
                 to_pgvector=to_pgvector,
             )
             if ev_kind:
-                events.append({"kind": ev_kind, "ref_id": meta["doc_id"], "label_ids": [label_id], "payload": {"store": "docs"}})
+                events.append(
+                    {
+                        "kind": ev_kind,
+                        "ref_id": meta["doc_id"],
+                        "label_ids": [label_id],
+                        "payload": {"store": "docs"},
+                    }
+                )
             count += 1
 
-        # Before the commit: if core can't be told, nothing is stored either, and the next run finds and reports it all.
         if events:
             _emit_events(client, t, events)
     return count

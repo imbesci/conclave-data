@@ -64,10 +64,22 @@ def _scan_write_dlp(text: str, deny_regex: str = "") -> str | None:
     return None
 
 
-def _meta_result(call, payload: dict, *, status: str = "ok", approval_id: str | None = None, label_ids: list[int] | None = None, is_error: bool = False) -> CallToolResult:
+def _meta_result(
+    call,
+    payload: dict,
+    *,
+    status: str = "ok",
+    approval_id: str | None = None,
+    label_ids: list[int] | None = None,
+    is_error: bool = False,
+) -> CallToolResult:
     meta = ToolResultMeta(
-        label_ids=label_ids or [], server=SERVER, epoch=call.claims.epoch, task_id=call.claims.task_id,
-        status=status, approval_id=approval_id,
+        label_ids=label_ids or [],
+        server=SERVER,
+        epoch=call.claims.epoch,
+        task_id=call.claims.task_id,
+        status=status,
+        approval_id=approval_id,
     )
     return CallToolResult(
         content=[TextContent(type="text", text=json.dumps(payload, default=str))],
@@ -106,7 +118,9 @@ def _clean_user_acl(raw: object) -> list[str] | None:
     return sorted(set(out))
 
 
-def _shared_query_params(q: str, users: list[str], *, limit: int | None = None, offset: int | None = None) -> list[tuple[str, str]]:
+def _shared_query_params(
+    q: str, users: list[str], *, limit: int | None = None, offset: int | None = None
+) -> list[tuple[str, str]]:
     params: list[tuple[str, str]] = [
         ("scope", "shared"),
         ("participants_encoding", "repeated"),
@@ -123,7 +137,12 @@ def _shared_query_params(q: str, users: list[str], *, limit: int | None = None, 
 
 
 class CrmClient:
-    def __init__(self, base: str | None = None, key: str | None = None, transport: httpx.AsyncBaseTransport | None = None):
+    def __init__(
+        self,
+        base: str | None = None,
+        key: str | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ):
         self.base = (base or os.environ.get("CRM_URL", "http://localhost:8290")).rstrip("/")
         self.key = key or os.environ.get("CRM_API_KEY", "dev-crm-key")
         self.transport = transport
@@ -241,8 +260,6 @@ class CrmClient:
                     offset += len(batch)
                 if data.get("has_more"):
                     truncated = True
-                # Defense-in-depth (M13): fail closed — require an explicit ACL covering every participant
-                # (or explicit non-empty desk groups); never accept un-ACL'd notes as public.
                 verified: list[dict] = []
                 for n in collected:
                     acl = _clean_user_acl(n.get("acl"))
@@ -262,9 +279,14 @@ class CrmClient:
             return [], any_truncated
         common = set.intersection(*({n["id"] for n in notes} for notes in notes_by_user))
         return [
-            n for n in notes_by_user[0]
-            if n["id"] in common and (
-                (_clean_user_acl(n.get("acl")) and all(u in _clean_user_acl(n.get("acl")) for u in clean_users))
+            n
+            for n in notes_by_user[0]
+            if n["id"] in common
+            and (
+                (
+                    _clean_user_acl(n.get("acl"))
+                    and all(u in _clean_user_acl(n.get("acl")) for u in clean_users)
+                )
                 or bool(_clean_group_list(n.get("groups")))
             )
         ], any_truncated
@@ -375,7 +397,6 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
     core = core or CoreClient(SERVER)
     crm = crm or CrmClient()
     guard = Guard(SERVER, core)
-    # Cache entries hold (label_id, monotonic_timestamp) so concurrent cold-cache interns still trigger an epoch refresh.
     user_label_cache: dict[tuple[tuple[str, ...], tuple[str, ...]], tuple[int, float]] = {}
     group_label_cache: dict[tuple[tuple[str, ...], tuple[str, ...]], tuple[int, float]] = {}
     server = build_server(
@@ -419,7 +440,9 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
                 log.warning("crm-mcp: dropping note %r with malformed groups/acl", n.get("id"))
                 continue
             if not groups and not acl:
-                log.warning("crm-mcp: dropping note %r missing both groups and acl (fail-closed)", n.get("id"))
+                log.warning(
+                    "crm-mcp: dropping note %r missing both groups and acl (fail-closed)", n.get("id")
+                )
                 continue
             if groups:
                 key = (tuple(groups), tuple(excluded))
@@ -489,8 +512,6 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
         if not labeled:
             return []
 
-        # Guard.check() already fetched the epoch with max_age=0; only re-fetch when at least one
-        # label was newly interned (or populated concurrently after guard.check() started).
         if interned_any or any(cached_at >= guard_started for _n, _lid, cached_at in labeled):
             permitted = set(
                 (await core.epoch(call.claims.space, call.claims.epoch, max_age=0)).permitted_label_ids
@@ -525,7 +546,6 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
         items = (await _label_and_filter(notes, call, guard_started=guard_started))[:limit]
         res = await labeled_result(call, core, SERVER, items)
         if truncated and res.content:
-            # Return truncation as structured JSON fields so callers/tools never encounter broken JSON (M13).
             first = res.content[0]
             if hasattr(first, "text") and isinstance(first.text, str):
                 try:
@@ -541,7 +561,10 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
                     first.text = json.dumps(payload, default=str)
         return res
 
-    @server.tool(name="get", description="Read one client call or meeting note by its id, such as one that is cited. Search returns whole notes already.")
+    @server.tool(
+        name="get",
+        description="Read one client call or meeting note by its id, such as one that is cited. Search returns whole notes already.",
+    )
     async def get(note_id: str) -> CallToolResult:
         guard_started = time.monotonic()
         try:
@@ -600,7 +623,11 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
         clean_body = (body or "").strip()
         clean_call_id = (call_id or "").strip()[:200] or None
         if not clean_client or not clean_title or not clean_body:
-            missing = [k for k, v in (("client", clean_client), ("title", clean_title), ("body", clean_body)) if not v]
+            missing = [
+                k
+                for k, v in (("client", clean_client), ("title", clean_title), ("body", clean_body))
+                if not v
+            ]
             return text_result(
                 json.dumps({"error": "client, title, and body are required", "missing_parameters": missing}),
                 is_error=True,
@@ -623,9 +650,13 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
             )
 
         rt_cfg = await core.runtime_config(max_age=2.0)
-        dlp_err = _scan_write_dlp(f"{clean_client}\n{clean_title}\n{clean_body}", str(rt_cfg.get("export_deny_regex") or ""))
+        dlp_err = _scan_write_dlp(
+            f"{clean_client}\n{clean_title}\n{clean_body}", str(rt_cfg.get("export_deny_regex") or "")
+        )
         if dlp_err:
-            return _meta_result(call, {"status": "declined", "reason": dlp_err}, status="declined", is_error=True)
+            return _meta_result(
+                call, {"status": "declined", "reason": dlp_err}, status="declined", is_error=True
+            )
 
         async def _verify_crm_flow() -> tuple[int, list[str]] | CallToolResult:
             label_info = await core.label_set_info(call.claims.task_id)
@@ -645,32 +676,68 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
                         is_error=True,
                     )
                 lid = await core.intern_label(all_of=clean_groups)
-                permitted = set((await core.epoch(call.claims.space, call.claims.epoch, max_age=0)).permitted_label_ids)
+                permitted = set(
+                    (await core.epoch(call.claims.space, call.claims.epoch, max_age=0)).permitted_label_ids
+                )
                 if lid not in permitted:
-                    return _meta_result(call, {"status": "declined", "reason": "target groups are outside this room's permitted scope"}, status="declined", is_error=True)
-                # C2: Verify target groups dominate every label this task has read.
+                    return _meta_result(
+                        call,
+                        {
+                            "status": "declined",
+                            "reason": "target groups are outside this room's permitted scope",
+                        },
+                        status="declined",
+                        is_error=True,
+                    )
                 if task_labels:
                     target_reads = await core.permitted_for_declared([clean_groups])
                     if not set(task_labels) <= target_reads:
-                        return _meta_result(call, {"status": "declined", "reason": "target groups are less restrictive than the data this task has read"}, status="declined", is_error=True)
+                        return _meta_result(
+                            call,
+                            {
+                                "status": "declined",
+                                "reason": "target groups are less restrictive than the data this task has read",
+                            },
+                            status="declined",
+                            is_error=True,
+                        )
                 return lid, []
 
             if clean_groups:
                 lid = await core.intern_label(all_of=clean_groups)
-                permitted = set((await core.epoch(call.claims.space, call.claims.epoch, max_age=0)).permitted_label_ids)
+                permitted = set(
+                    (await core.epoch(call.claims.space, call.claims.epoch, max_age=0)).permitted_label_ids
+                )
                 if lid not in permitted:
-                    return _meta_result(call, {"status": "declined", "reason": "target groups are outside this room's permitted scope"}, status="declined", is_error=True)
-                # C2: Verify target groups dominate every label this task has read.
+                    return _meta_result(
+                        call,
+                        {
+                            "status": "declined",
+                            "reason": "target groups are outside this room's permitted scope",
+                        },
+                        status="declined",
+                        is_error=True,
+                    )
                 if task_labels:
                     target_reads = await core.permitted_for_declared([clean_groups])
                     if not set(task_labels) <= target_reads:
-                        return _meta_result(call, {"status": "declined", "reason": "target groups are less restrictive than the data this task has read"}, status="declined", is_error=True)
+                        return _meta_result(
+                            call,
+                            {
+                                "status": "declined",
+                                "reason": "target groups are less restrictive than the data this task has read",
+                            },
+                            status="declined",
+                            is_error=True,
+                        )
                 note_acl = clean_acl
-                # C2: Always flow-check ACL recipients even when groups are also specified!
                 if note_acl and task_labels and not await core.flow_allowed(task_labels, note_acl):
                     return _meta_result(
                         call,
-                        {"status": "declined", "reason": "This note includes information that not all target ACL recipients may read."},
+                        {
+                            "status": "declined",
+                            "reason": "This note includes information that not all target ACL recipients may read.",
+                        },
                         status="declined",
                         is_error=True,
                     )
@@ -680,7 +747,10 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
             if task_labels and not await core.flow_allowed(task_labels, note_acl):
                 return _meta_result(
                     call,
-                    {"status": "declined", "reason": "This note includes information that not all target ACL recipients may read."},
+                    {
+                        "status": "declined",
+                        "reason": "This note includes information that not all target ACL recipients may read.",
+                    },
                     status="declined",
                     is_error=True,
                 )
@@ -692,8 +762,6 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
             return checked
         lid, note_acl = checked
 
-        # Keep gate_args aligned with core's canonical_tool_args("crm.create_note", ...) so harness pre-mint
-        # approval and server-side check_tool_approval share the exact same call_digest (M1, M2).
         gate_args = {
             "client": clean_client,
             "title": clean_title,
@@ -702,11 +770,17 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
             **({"acl": clean_acl} if clean_acl else {}),
             **({"date": date.strip()} if date and date.strip() else {}),
         }
-        gate = await core.check_tool_approval(call.claims.task_id, f"{SERVER}.create_note", gate_args, call_id=clean_call_id)
+        gate = await core.check_tool_approval(
+            call.claims.task_id, f"{SERVER}.create_note", gate_args, call_id=clean_call_id
+        )
         if gate.get("status") == "approval_required":
             return _meta_result(
                 call,
-                {"status": "approval_required", "approval_id": gate.get("approval_id"), "approver": gate.get("approver")},
+                {
+                    "status": "approval_required",
+                    "approval_id": gate.get("approval_id"),
+                    "approver": gate.get("approver"),
+                },
                 status="approval_required",
                 approval_id=gate.get("approval_id"),
             )
@@ -719,28 +793,29 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
                 is_error=True,
             )
 
-        # C2 TOCTOU re-check: repeat dominance and ACL flow check right before creating the CRM note!
         rechecked = await _verify_crm_flow()
         if isinstance(rechecked, CallToolResult):
             return rechecked
         lid, note_acl = rechecked
 
         idem_key = f"{call.claims.task_id}:{clean_call_id}" if clean_call_id else None
-        created = await crm.create_note({
-            "client": clean_client,
-            "title": clean_title,
-            "body": clean_body,
-            "acl": note_acl,
-            "groups": clean_groups,
-            "author": call.claims.requested_by,
-            **({"date": date.strip()} if date and date.strip() else {}),
-            **({"idempotency_key": idem_key} if idem_key else {}),
-        })
+        created = await crm.create_note(
+            {
+                "client": clean_client,
+                "title": clean_title,
+                "body": clean_body,
+                "acl": note_acl,
+                "groups": clean_groups,
+                "author": call.claims.requested_by,
+                **({"date": date.strip()} if date and date.strip() else {}),
+                **({"idempotency_key": idem_key} if idem_key else {}),
+            }
+        )
         try:
-            await core.emit_events([
-                {"server": SERVER, "kind": "created", "source_id": created["id"], "label_ids": [lid]}
-            ])
-        except Exception:  # the note is saved; only what waits on "a note was added" misses this one
+            await core.emit_events(
+                [{"server": SERVER, "kind": "created", "source_id": created["id"], "label_ids": [lid]}]
+            )
+        except Exception:
             log.warning("a new note was saved but not announced", exc_info=True)
         return _meta_result(
             call,

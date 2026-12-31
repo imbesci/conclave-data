@@ -69,8 +69,6 @@ class FieldSpec:
     groupable: bool = True
 
 
-# Loaders sometimes write a figure as text ("250000000"). Plain numbers in text count; anything else ("n/a", "1,200",
-# "$5m") is no usable number. The lengths are bounded so a value can't grow past what a float holds.
 _NUMBER_TEXT = r"^ *[+-]?[0-9]{1,40}(\.[0-9]{1,40})?([eE][+-]?[0-9]{1,2})? *$"
 
 
@@ -242,7 +240,11 @@ def parse_spec(raw: dict[str, Any]) -> QuerySpec:
         _parse_date(spec.start_date, "start_date")
     if spec.end_date:
         _parse_date(spec.end_date, "end_date")
-    if spec.start_date and spec.end_date and _parse_date(spec.start_date, "start_date") > _parse_date(spec.end_date, "end_date"):
+    if (
+        spec.start_date
+        and spec.end_date
+        and _parse_date(spec.start_date, "start_date") > _parse_date(spec.end_date, "end_date")
+    ):
         raise QueryError("start_date must be on or before end_date")
 
     seen_groups: set[str] = set()
@@ -270,9 +272,13 @@ def parse_spec(raw: dict[str, Any]) -> QuerySpec:
             f_spec = CATALOG.get(m.field or "")
             w_spec = CATALOG.get(m.weight_field or "")
             if not f_spec or f_spec.kind != "number":
-                raise QueryError(f"measure {m.name}: weighted_avg requires numeric field from {NUMERIC_FIELDS}")
+                raise QueryError(
+                    f"measure {m.name}: weighted_avg requires numeric field from {NUMERIC_FIELDS}"
+                )
             if not w_spec or w_spec.kind != "number":
-                raise QueryError(f"measure {m.name}: weighted_avg requires numeric weight_field from {NUMERIC_FIELDS}")
+                raise QueryError(
+                    f"measure {m.name}: weighted_avg requires numeric weight_field from {NUMERIC_FIELDS}"
+                )
         else:
             f_spec = CATALOG.get(m.field or "")
             if not f_spec or f_spec.kind != "number":
@@ -280,7 +286,12 @@ def parse_spec(raw: dict[str, Any]) -> QuerySpec:
 
     ratio_names: set[str] = set()
     for r in spec.ratios:
-        if not _IDENT_RE.fullmatch(r.name) or r.name in reserved or r.name in measure_names or r.name in ratio_names:
+        if (
+            not _IDENT_RE.fullmatch(r.name)
+            or r.name in reserved
+            or r.name in measure_names
+            or r.name in ratio_names
+        ):
             raise QueryError(f"invalid or duplicate ratio name {r.name!r}")
         if r.numerator not in measure_names:
             raise QueryError(f"ratio {r.name}: unknown numerator measure {r.numerator!r}")
@@ -310,7 +321,9 @@ def parse_spec(raw: dict[str, Any]) -> QuerySpec:
     having_cols = computed_cols | compare_cols
     for h in spec.having:
         if h.measure not in having_cols:
-            raise QueryError(f"having: unknown measure/ratio/share {h.measure!r}; available: {sorted(having_cols)}")
+            raise QueryError(
+                f"having: unknown measure/ratio/share {h.measure!r}; available: {sorted(having_cols)}"
+            )
         if h.op == "between":
             if not isinstance(h.value, list) or len(h.value) != 2:
                 raise QueryError(f"having {h.measure}: between requires [low, high]")
@@ -325,7 +338,6 @@ def parse_spec(raw: dict[str, Any]) -> QuerySpec:
         if s.field not in valid_sort:
             raise QueryError(f"sort_by: unknown field {s.field!r}; available: {sorted(valid_sort)}")
 
-    # Validate filters early so errors are clear.
     for idx, flt in enumerate(spec.filters):
         _compile_filter(flt, {}, f"f{idx}")
 
@@ -343,7 +355,9 @@ def _compile_filter(flt: FilterSpec, params: dict[str, Any], prefix: str) -> str
         if not isinstance(flt.value, bool):
             raise QueryError(f"filter {flt.field} is_empty requires true or false")
         if fs.kind == "text":
-            return f"({expr} is null or {expr} = '')" if flt.value else f"({expr} is not null and {expr} <> '')"
+            return (
+                f"({expr} is null or {expr} = '')" if flt.value else f"({expr} is not null and {expr} <> '')"
+            )
         return f"({expr} is null)" if flt.value else f"({expr} is not null)"
 
     if op == "contains":
@@ -386,7 +400,6 @@ def _compile_filter(flt: FilterSpec, params: dict[str, Any], prefix: str) -> str
         params[k] = _parse_typed(fs, flt.value, f"filter {flt.field}")
         return f"({expr} {sym} %({k})s)"
 
-    # eq / neq
     k = f"{prefix}_v"
     params[k] = _parse_typed(fs, flt.value, f"filter {flt.field}")
     if op == "eq":
@@ -396,12 +409,7 @@ def _compile_filter(flt: FilterSpec, params: dict[str, Any], prefix: str) -> str
 
 def _numeric_measure_fields(spec: QuerySpec) -> list[str]:
     """Distinct numeric fields referenced by any measure (including count/count_distinct on numeric fields)."""
-    used = [
-        f
-        for m in spec.measures
-        for f in (m.field, m.weight_field)
-        if f and CATALOG[f].kind == "number"
-    ]
+    used = [f for m in spec.measures for f in (m.field, m.weight_field) if f and CATALOG[f].kind == "number"]
     return list(dict.fromkeys(used))
 
 
@@ -416,8 +424,8 @@ def _measure_sql(m: MeasureSpec, preparsed: set[str] | None = None) -> str:
             return "count(*)"
         return f"count({_col(m.field)})"
     if m.op == "count_distinct":
-        return f"count(distinct {_col(m.field)})"  # type: ignore[arg-type]
-    expr = _col(m.field)  # type: ignore[arg-type]
+        return f"count(distinct {_col(m.field)})"
+    expr = _col(m.field)
     if m.op == "sum":
         return f"sum({expr})"
     if m.op == "avg":
@@ -429,8 +437,10 @@ def _measure_sql(m: MeasureSpec, preparsed: set[str] | None = None) -> str:
     if m.op == "median":
         return f"percentile_cont(0.5) within group (order by {expr})"
     if m.op == "weighted_avg":
-        wexpr = _col(m.weight_field)  # type: ignore[arg-type]
-        return f"(sum(({expr}) * ({wexpr})) / nullif(sum(case when ({expr}) is not null then ({wexpr}) end), 0))"
+        wexpr = _col(m.weight_field)
+        return (
+            f"(sum(({expr}) * ({wexpr})) / nullif(sum(case when ({expr}) is not null then ({wexpr}) end), 0))"
+        )
     raise QueryError(f"unsupported measure op {m.op}")
 
 
@@ -468,14 +478,15 @@ def _base_cte_sql(
     user_where = (" and " + " and ".join(filter_clauses)) if filter_clauses else ""
 
     if spec.series_by:
-        grain = spec.series_by  # allow-listed literal: day | month | quarter
+        grain = spec.series_by
         period_span = {"day": "1 day", "month": "1 month", "quarter": "3 months"}[grain]
-        period_end = f"(date_trunc('{grain}', as_of::timestamp) + interval '{period_span}' - interval '1 day')::date"
+        period_end = (
+            f"(date_trunc('{grain}', as_of::timestamp) + interval '{period_span}' - interval '1 day')::date"
+        )
         end_bound = ""
         if spec.end_date:
             params[f"{p}end_date"] = _parse_date(spec.end_date, "end_date")
             end_bound = f"and as_of <= %({p}end_date)s"
-            # The last period stops at the end date: what happened after it is not part of this answer.
             period_end = f"least({period_end}, %({p}end_date)s::date)"
         start_bound = period_bound = ""
         first_period = "min(period)"
@@ -486,11 +497,6 @@ def _base_cte_sql(
             period_bound = f"where period >= {start_period}"
             first_period = f"greatest(min(period), {start_period})"
         params[f"{p}today"] = dt.date.today()
-        # Periods are driven only by records whose period-end snapshot in that period satisfies user_where, so
-        # filtered-out records never fabricate phantom periods. The periods between the first and the last of those are
-        # listed too, as nothing new in a period doesn't mean no figures, but none that is still to come. The snapshot
-        # that was each record's state at every period end is then carried forward and filtered by user_where. A
-        # snapshot that something newer had replaced by then is left out, also when the newer one is hidden.
         cte = f"""
         {p}visible as{mat} (
           select record_id, as_of, superseded_on, kind, title, body, label_id
@@ -562,8 +568,6 @@ def _base_cte_sql(
     if target_date:
         params[f"{p}as_of"] = _parse_date(target_date, "as_of")
         if not filter_clauses:
-            # With no user filters, every active snapshot enters base directly; superseded snapshots cannot
-            # affect taint, so we push the superseded_on predicate straight into the record_history scan.
             cte = f"""
             {p}base as{mat} (
               select record_id, as_of, kind, title, body, label_id{extra_nums}
@@ -657,11 +661,12 @@ def _aggregate_block(
       {having_non_empty}
     )"""
 
-    # Enriched CTE: ratios computed on aggregated totals + share_of_total window functions
     extra_exprs: list[str] = []
     for idx, r in enumerate(spec.ratios):
         if r.multiply_by == 1.0:
-            extra_exprs.append(f'("{r.numerator}"::numeric / nullif("{r.denominator}"::numeric, 0)) as "{r.name}"')
+            extra_exprs.append(
+                f'("{r.numerator}"::numeric / nullif("{r.denominator}"::numeric, 0)) as "{r.name}"'
+            )
         else:
             mk = f"{p}rm_{idx}"
             params[mk] = r.multiply_by
@@ -670,7 +675,9 @@ def _aggregate_block(
             )
     part = 'partition by "period"' if include_period else ""
     for s_m in spec.share_of_total:
-        extra_exprs.append(f'("{s_m}"::numeric / nullif(sum("{s_m}"::numeric) over ({part}), 0)) as "{s_m}_share"')
+        extra_exprs.append(
+            f'("{s_m}"::numeric / nullif(sum("{s_m}"::numeric) over ({part}), 0)) as "{s_m}_share"'
+        )
 
     enriched_select = ", ".join(["*", *extra_exprs]) if extra_exprs else "*"
     enriched_cte = f"""
@@ -683,7 +690,7 @@ def _aggregate_block(
 
 def build_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str, dict[str, Any]]:
     """Build ``(data_sql, labels_sql, params)`` for ``spec``."""
-    params: dict[str, Any] = {"permitted": list(permitted), "kind": spec.kind, "limit": spec.limit + 1}  # one more, to know whether that is all
+    params: dict[str, Any] = {"permitted": list(permitted), "kind": spec.kind, "limit": spec.limit + 1}
 
     if spec.compare_to:
         cur_cte, cur_taint, _ = _base_cte_sql(spec, params, as_of_override=spec.as_of, cte_prefix="cur_")
@@ -713,7 +720,9 @@ def build_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str, dict[str
         compare_keys as (
           select 1 as _k where exists (select 1 from cur_enriched) or exists (select 1 from pri_enriched)
         )"""
-            from_clause = "from compare_keys k left join cur_enriched c on true left join pri_enriched p on true"
+            from_clause = (
+                "from compare_keys k left join cur_enriched c on true left join pri_enriched p on true"
+            )
             sel_parts = []
         additive_names = {m.name for m in spec.measures if m.op in ("sum", "count", "count_distinct")}
         metric_names = [m.name for m in spec.measures] + [r.name for r in spec.ratios]
@@ -721,7 +730,9 @@ def build_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str, dict[str
             sel_parts.append(f'c."{col}" as "{col}"')
             sel_parts.append(f'p."{col}" as "{col}_prior"')
             if col in additive_names:
-                sel_parts.append(f'(coalesce(c."{col}"::numeric, 0) - coalesce(p."{col}"::numeric, 0)) as "{col}_change"')
+                sel_parts.append(
+                    f'(coalesce(c."{col}"::numeric, 0) - coalesce(p."{col}"::numeric, 0)) as "{col}_change"'
+                )
                 sel_parts.append(
                     f'((coalesce(c."{col}"::numeric, 0) - p."{col}"::numeric) / nullif(abs(p."{col}"::numeric), 0)) as "{col}_pct_change"'
                 )
@@ -740,9 +751,7 @@ def build_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str, dict[str
             having_sql = "where " + " and ".join(h_clauses)
 
         if spec.sort_by:
-            order_sql = "order by " + ", ".join(
-                f'"{s.field}" {s.direction} nulls last' for s in spec.sort_by
-            )
+            order_sql = "order by " + ", ".join(f'"{s.field}" {s.direction} nulls last' for s in spec.sort_by)
         else:
             first_m = spec.measures[0].name
             order_sql = f'order by "{first_m}" desc nulls last'
@@ -751,7 +760,7 @@ def build_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str, dict[str
         data_sql = f"""
         {common_ctes},
         compared as (
-          select {', '.join(sel_parts)}
+          select {", ".join(sel_parts)}
           {from_clause}
         )
         select * from compared
@@ -780,9 +789,7 @@ def build_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str, dict[str
         having_sql = "where " + " and ".join(h_clauses)
 
     if spec.sort_by:
-        order_sql = "order by " + ", ".join(
-            f'"{s.field}" {s.direction} nulls last' for s in spec.sort_by
-        )
+        order_sql = "order by " + ", ".join(f'"{s.field}" {s.direction} nulls last' for s in spec.sort_by)
     elif include_period:
         dim_ord = "".join(f', "{g}" asc nulls last' for g in spec.group_by)
         order_sql = f'order by "period" asc{dim_ord}'
@@ -823,7 +830,8 @@ def missing_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, dict[str, A
         ctes, _, _ = _base_cte_sql(spec, params)
         rows = "base"
     counts = "".join(
-        f', count(distinct record_id) filter (where {CATALOG[f].sql_expr} is null)::int as "{f}"' for f in measured_fields(spec)
+        f', count(distinct record_id) filter (where {CATALOG[f].sql_expr} is null)::int as "{f}"'
+        for f in measured_fields(spec)
     )
     return f"with {ctes} select count(distinct record_id)::int as records{counts} from {rows}", params
 
@@ -839,18 +847,32 @@ def _missing_words(missing: dict[str, int], records: int) -> str:
 
 def plain_description(spec: QuerySpec) -> tuple[str, str]:
     """Return ``(title, plain_query)`` describing the query in plain analyst English."""
-    kind_plural = {"exposure": "Exposures", "position": "Positions", "deal": "Deals", "memo": "Memos", "note": "Notes"}[spec.kind]
+    kind_plural = {
+        "exposure": "Exposures",
+        "position": "Positions",
+        "deal": "Deals",
+        "memo": "Memos",
+        "note": "Notes",
+    }[spec.kind]
     m_words = []
     for m in spec.measures:
         if m.op == "count":
             m_words.append(f"count of {CATALOG[m.field].label.lower()}" if m.field else "record count")
         elif m.op == "count_distinct":
-            m_words.append(f"distinct {CATALOG[m.field].label.lower()}")  # type: ignore[index]
+            m_words.append(f"distinct {CATALOG[m.field].label.lower()}")
         elif m.op == "weighted_avg":
-            m_words.append(f"{CATALOG[m.weight_field].label.lower()}-weighted average {CATALOG[m.field].label.lower()}")  # type: ignore[index]
+            m_words.append(
+                f"{CATALOG[m.weight_field].label.lower()}-weighted average {CATALOG[m.field].label.lower()}"
+            )
         else:
-            op_lbl = {"sum": "total", "avg": "average", "min": "minimum", "max": "maximum", "median": "median"}[m.op]
-            m_words.append(f"{op_lbl} {CATALOG[m.field].label.lower()}")  # type: ignore[index]
+            op_lbl = {
+                "sum": "total",
+                "avg": "average",
+                "min": "minimum",
+                "max": "maximum",
+                "median": "median",
+            }[m.op]
+            m_words.append(f"{op_lbl} {CATALOG[m.field].label.lower()}")
     for r in spec.ratios:
         m_words.append(f"ratio {r.name.replace('_', ' ')} ({r.numerator} / {r.denominator})")
     for s_m in spec.share_of_total:
@@ -906,7 +928,9 @@ def _filter_words(f: FilterSpec) -> str:
     if f.op in ("in", "not_in"):
         verb = "in" if f.op == "in" else "not in"
         return f"{lbl} {verb} ({', '.join(str(v) for v in f.value)})"
-    verb = {"eq": "=", "neq": "!=", "gt": ">", "gte": ">=", "lt": "<", "lte": "<=", "contains": "contains"}[f.op]
+    verb = {"eq": "=", "neq": "!=", "gt": ">", "gte": ">=", "lt": "<", "lte": "<=", "contains": "contains"}[
+        f.op
+    ]
     return f"{lbl} {verb} {f.value}"
 
 
@@ -921,7 +945,9 @@ def output_columns(spec: QuerySpec) -> list[dict[str, str]]:
         cols.append({"key": "period", "label": spec.series_by.capitalize()})
     for g in spec.group_by:
         cols.append({"key": g, "label": CATALOG[g].label})
-    for name, unit in [(m.name, {}) for m in spec.measures] + [(r.name, ratio_units.get(r.multiply_by, {})) for r in spec.ratios]:
+    for name, unit in [(m.name, {}) for m in spec.measures] + [
+        (r.name, ratio_units.get(r.multiply_by, {})) for r in spec.ratios
+    ]:
         lbl = name.replace("_", " ").capitalize()
         cols.append({"key": name, "label": lbl, **unit})
         if spec.compare_to:
@@ -929,13 +955,21 @@ def output_columns(spec: QuerySpec) -> list[dict[str, str]]:
             cols.append({"key": f"{name}_change", "label": f"{lbl} change", **unit})
             cols.append({"key": f"{name}_pct_change", "label": f"{lbl} % change", "unit": "fraction"})
     for s_m in spec.share_of_total:
-        cols.append({"key": f"{s_m}_share", "label": f"{s_m.replace('_', ' ').capitalize()} share", "unit": "fraction"})
+        cols.append(
+            {
+                "key": f"{s_m}_share",
+                "label": f"{s_m.replace('_', ' ').capitalize()} share",
+                "unit": "fraction",
+            }
+        )
     cols.append({"key": "row_count", "label": "Records"})
     return cols
 
 
 def query_ref(spec: QuerySpec) -> str:
-    canonical = json.dumps(spec.model_dump(mode="json", exclude_none=True), sort_keys=True, separators=(",", ":"))
+    canonical = json.dumps(
+        spec.model_dump(mode="json", exclude_none=True), sort_keys=True, separators=(",", ":")
+    )
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
     return f"query:{spec.kind}:{digest}"
 
@@ -1005,7 +1039,9 @@ def build_combined_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str,
         compare_keys as (
           select 1 as _k where exists (select 1 from cur_enriched) or exists (select 1 from pri_enriched)
         )"""
-            from_clause = "from compare_keys k left join cur_enriched c on true left join pri_enriched p on true"
+            from_clause = (
+                "from compare_keys k left join cur_enriched c on true left join pri_enriched p on true"
+            )
             sel_parts = []
         additive_names = {m.name for m in spec.measures if m.op in ("sum", "count", "count_distinct")}
         metric_names = [m.name for m in spec.measures] + [r.name for r in spec.ratios]
@@ -1013,7 +1049,9 @@ def build_combined_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str,
             sel_parts.append(f'c."{col}" as "{col}"')
             sel_parts.append(f'p."{col}" as "{col}_prior"')
             if col in additive_names:
-                sel_parts.append(f'(coalesce(c."{col}"::numeric, 0) - coalesce(p."{col}"::numeric, 0)) as "{col}_change"')
+                sel_parts.append(
+                    f'(coalesce(c."{col}"::numeric, 0) - coalesce(p."{col}"::numeric, 0)) as "{col}_change"'
+                )
                 sel_parts.append(
                     f'((coalesce(c."{col}"::numeric, 0) - p."{col}"::numeric) / nullif(abs(p."{col}"::numeric), 0)) as "{col}_pct_change"'
                 )
@@ -1032,9 +1070,7 @@ def build_combined_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str,
             having_sql = "where " + " and ".join(h_clauses)
 
         if spec.sort_by:
-            order_sql = "order by " + ", ".join(
-                f'"{s.field}" {s.direction} nulls last' for s in spec.sort_by
-            )
+            order_sql = "order by " + ", ".join(f'"{s.field}" {s.direction} nulls last' for s in spec.sort_by)
         else:
             first_m = spec.measures[0].name
             order_sql = f'order by "{first_m}" desc nulls last'
@@ -1046,7 +1082,7 @@ def build_combined_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str,
         display_sql = f"""
         with {cur_cte}, {pri_cte}, {cur_agg}, {pri_agg}, {keys_cte},
         compared as (
-          select {', '.join(sel_parts)}
+          select {", ".join(sel_parts)}
           {from_clause}
         )
         select * from compared
@@ -1057,7 +1093,7 @@ def build_combined_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str,
         combined_sql = f"""
         with {cur_cte}{cur_taint}, {pri_cte}{pri_taint}, {cur_agg}, {pri_agg}, {keys_cte},
         compared as (
-          select {', '.join(sel_parts)}
+          select {", ".join(sel_parts)}
           {from_clause}
         ),
         final_rows as (
@@ -1095,9 +1131,7 @@ def build_combined_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str,
         having_sql = "where " + " and ".join(h_clauses)
 
     if spec.sort_by:
-        order_sql = "order by " + ", ".join(
-            f'"{s.field}" {s.direction} nulls last' for s in spec.sort_by
-        )
+        order_sql = "order by " + ", ".join(f'"{s.field}" {s.direction} nulls last' for s in spec.sort_by)
     elif include_period:
         dim_ord = "".join(f', "{g}" asc nulls last' for g in spec.group_by)
         order_sql = f'order by "period" asc{dim_ord}'
@@ -1196,7 +1230,6 @@ async def execute_query(conn, spec: QuerySpec, permitted: list[int]) -> dict[str
     ]
     title, plain = plain_description(spec)
     if spec.series_by:
-        # Said of every series: whether it applies would depend on records that aren't in the answer.
         plain += (
             f" Each {spec.series_by} shows the figures as they stood at its end, also when nothing new was booked in it."
             " Periods after the latest new snapshot, or still to come without one, are not listed, which doesn't mean that there is nothing: use as_of for those."
@@ -1212,8 +1245,10 @@ async def execute_query(conn, spec: QuerySpec, permitted: list[int]) -> dict[str
         "title": title,
         "plain_query": plain,
         "sql": display_sql,
-        # The question itself, so that a person can put it on their Home page and have it asked again.
-        "query": {**spec.model_dump(mode="json", exclude_none=True, exclude_defaults=True), "limit": spec.limit},
+        "query": {
+            **spec.model_dump(mode="json", exclude_none=True, exclude_defaults=True),
+            "limit": spec.limit,
+        },
         "columns": cols,
         "rows": rows,
         **({"truncated": True} if more else {}),

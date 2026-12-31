@@ -96,10 +96,22 @@ def _chunk_text(body: str, max_chars: int = 1500) -> list[str]:
     return chunks
 
 
-def _meta_result(call, payload: dict, *, status: str = "ok", approval_id: str | None = None, label_ids: list[int] | None = None, is_error: bool = False) -> CallToolResult:
+def _meta_result(
+    call,
+    payload: dict,
+    *,
+    status: str = "ok",
+    approval_id: str | None = None,
+    label_ids: list[int] | None = None,
+    is_error: bool = False,
+) -> CallToolResult:
     meta = ToolResultMeta(
-        label_ids=label_ids or [], server=SERVER, epoch=call.claims.epoch, task_id=call.claims.task_id,
-        status=status, approval_id=approval_id,
+        label_ids=label_ids or [],
+        server=SERVER,
+        epoch=call.claims.epoch,
+        task_id=call.claims.task_id,
+        status=status,
+        approval_id=approval_id,
     )
     return CallToolResult(
         content=[TextContent(type="text", text=json.dumps(payload, default=str))],
@@ -111,7 +123,9 @@ def _meta_result(call, payload: dict, *, status: str = "ok", approval_id: str | 
 async def _ensure_vector_version(conn) -> tuple[int, ...]:
     global _vector_version
     if _vector_version is None:
-        row = await (await conn.execute("select extversion from pg_extension where extname = 'vector'")).fetchone()
+        row = await (
+            await conn.execute("select extversion from pg_extension where extname = 'vector'")
+        ).fetchone()
         _vector_version = tuple(int(x) for x in row["extversion"].split(".")[:2]) if row else (0, 0)
     return _vector_version
 
@@ -129,7 +143,9 @@ async def _tune_ann(conn) -> None:
     await conn.execute(_tune_ann_sql(ver))
 
 
-def _render_export_markdown(docs: list[dict[str, Any]], chunks: list[dict[str, Any]]) -> tuple[bytes, list[int]]:
+def _render_export_markdown(
+    docs: list[dict[str, Any]], chunks: list[dict[str, Any]]
+) -> tuple[bytes, list[int]]:
     """Group ordered chunks by doc_id in O(C + D) and render one combined markdown artifact + sorted label IDs."""
     chunks_by_doc: dict[str, list[str]] = defaultdict(list)
     chunk_labels: set[int] = set()
@@ -166,7 +182,6 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
     )
     async def search(query: str, k: int = 8) -> CallToolResult:
         k = max(1, min(k, 25))
-        # Authorize strictly before embedding so revoked/unauthorized callers never invoke paid Bedrock APIs.
         try:
             call = await guard.check("search")
         except PermissionError as exc:
@@ -268,7 +283,9 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             chunks = json.loads(chunks)
         full_text = "\n\n".join(c["text"] for c in chunks)
         pages = sorted({c["page"] for c in chunks if c["page"] is not None})
-        chunk_labels = sorted({int(c["label_id"]) for c in chunks if int(c["label_id"]) != int(doc["label_id"])})
+        chunk_labels = sorted(
+            {int(c["label_id"]) for c in chunks if int(c["label_id"]) != int(doc["label_id"])}
+        )
         ev: dict = {
             "kind": "passage",
             "doc_id": doc["doc_id"],
@@ -332,11 +349,22 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
         data, label_ids = _render_export_markdown(docs, chunks)
         uri = await artifacts.put(call.claims.space, call.claims.epoch, name, data)
         artifact_id = await core.create_artifact(
-            space_id=call.claims.space, epoch=call.claims.epoch, task_id=call.claims.task_id,
-            label_ids=label_ids, uri=uri, kind="markdown", name=name, size_bytes=len(data),
+            space_id=call.claims.space,
+            epoch=call.claims.epoch,
+            task_id=call.claims.task_id,
+            label_ids=label_ids,
+            uri=uri,
+            kind="markdown",
+            name=name,
+            size_bytes=len(data),
         )
         return await labeled_result(
-            call, core, SERVER, [], extra_label_ids=label_ids, artifact_ids=[artifact_id],
+            call,
+            core,
+            SERVER,
+            [],
+            extra_label_ids=label_ids,
+            artifact_ids=[artifact_id],
             payload=[{"artifact_id": artifact_id, "documents": [d["doc_id"] for d in docs]}],
         )
 
@@ -380,9 +408,13 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             )
 
         rt_cfg = await core.runtime_config(max_age=2.0)
-        dlp_err = _scan_publish_dlp(f"{clean_title}\n{clean_body}", str(rt_cfg.get("export_deny_regex") or ""))
+        dlp_err = _scan_publish_dlp(
+            f"{clean_title}\n{clean_body}", str(rt_cfg.get("export_deny_regex") or "")
+        )
         if dlp_err:
-            return _meta_result(call, {"status": "declined", "reason": dlp_err}, status="declined", is_error=True)
+            return _meta_result(
+                call, {"status": "declined", "reason": dlp_err}, status="declined", is_error=True
+            )
 
         clean_groups = sorted({g.strip() for g in (label_groups or []) if isinstance(g, str) and g.strip()})
         if clean_groups and clean_audience == "firm_wide":
@@ -401,21 +433,28 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             task_labels = sorted({int(x) for x in (label_info.get("label_ids") or [])})
             if clean_groups:
                 lid = await core.intern_label(all_of=clean_groups)
-                permitted = set((await core.epoch(call.claims.space, call.claims.epoch, max_age=0)).permitted_label_ids)
+                permitted = set(
+                    (await core.epoch(call.claims.space, call.claims.epoch, max_age=0)).permitted_label_ids
+                )
                 if lid not in permitted:
                     return _meta_result(
                         call,
-                        {"status": "declined", "reason": "target label_groups are outside this room's permitted scope"},
+                        {
+                            "status": "declined",
+                            "reason": "target label_groups are outside this room's permitted scope",
+                        },
                         status="declined",
                         is_error=True,
                     )
-                # C2: Prevent label downgrading — target audience MUST be permitted to read every task read label.
                 if task_labels:
                     target_reads = await core.permitted_for_declared([clean_groups])
                     if not set(task_labels) <= target_reads:
                         return _meta_result(
                             call,
-                            {"status": "declined", "reason": "target label_groups are less restrictive than the data this task has read"},
+                            {
+                                "status": "declined",
+                                "reason": "target label_groups are less restrictive than the data this task has read",
+                            },
                             status="declined",
                             is_error=True,
                         )
@@ -426,7 +465,10 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
                 if lbl.get("none_of"):
                     return _meta_result(
                         call,
-                        {"status": "declined", "reason": "content with exclusion barrier labels cannot be published without explicit approved label_groups"},
+                        {
+                            "status": "declined",
+                            "reason": "content with exclusion barrier labels cannot be published without explicit approved label_groups",
+                        },
                         status="declined",
                         is_error=True,
                     )
@@ -439,14 +481,16 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
                         else f"Groups (any): {', '.join(any_of)}"
                     )
                     return lid, all_of, any_of, aud_desc
-            # M-5: Never silently publish firm-wide without an explicit audience='firm_wide' confirmation.
             if clean_audience == "firm_wide":
                 if task_labels:
                     target_reads = await core.permitted_for_declared([[]])
                     if not set(task_labels) <= target_reads:
                         return _meta_result(
                             call,
-                            {"status": "declined", "reason": "restricted task data cannot be published firm-wide"},
+                            {
+                                "status": "declined",
+                                "reason": "restricted task data cannot be published firm-wide",
+                            },
                             status="declined",
                             is_error=True,
                         )
@@ -481,12 +525,12 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             return resolved
         lid, doc_all_of, doc_any_of, audience_label = resolved
 
-        # M1: Deterministic idempotent doc_id when call_id is provided.
         doc_id = (
             f"doc_{hashlib.sha256(f'{call.claims.task_id}:{clean_call_id}'.encode()).hexdigest()[:12]}"
             if clean_call_id
             else f"doc_{uuid.uuid4().hex[:12]}"
         )
+
         def _audience_fields(all_of: list[str], any_of: list[str]) -> dict[str, Any]:
             if all_of and any_of:
                 return {
@@ -510,7 +554,9 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
                 ).fetchone()
                 if existing:
                     cnt = await (
-                        await conn.execute("select count(*)::int as n from chunk where doc_id = %s", (doc_id,))
+                        await conn.execute(
+                            "select count(*)::int as n from chunk where doc_id = %s", (doc_id,)
+                        )
                     ).fetchone()
                     ex_all = list(existing.get("acg_all_of") or [])
                     ex_any = list(existing.get("acg_any_of") or [])
@@ -536,11 +582,18 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
             **({"label_groups": clean_groups} if clean_groups else {}),
             **({"audience": clean_audience} if clean_audience else {}),
         }
-        gate = await core.check_tool_approval(call.claims.task_id, f"{SERVER}.publish", gate_args, call_id=clean_call_id)
+        gate = await core.check_tool_approval(
+            call.claims.task_id, f"{SERVER}.publish", gate_args, call_id=clean_call_id
+        )
         if gate.get("status") == "approval_required":
             return _meta_result(
                 call,
-                {"status": "approval_required", "approval_id": gate.get("approval_id"), "approver": gate.get("approver"), "audience": audience_label},
+                {
+                    "status": "approval_required",
+                    "approval_id": gate.get("approval_id"),
+                    "approver": gate.get("approver"),
+                    "audience": audience_label,
+                },
                 status="approval_required",
                 approval_id=gate.get("approval_id"),
             )
@@ -553,7 +606,6 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
                 is_error=True,
             )
 
-        # C2 TOCTOU re-check: re-verify label dominance & room scope right before writing!
         rechecked = await _resolve_and_verify_label()
         if isinstance(rechecked, CallToolResult):
             return rechecked
@@ -568,7 +620,15 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
                        values (%s, %s, %s, %s, %s, %s, %s)
                        on conflict (doc_id) do nothing
                        returning doc_id""",
-                    (doc_id, clean_title, clean_source, f"conclave://task/{call.claims.task_id}", doc_all_of, doc_any_of, lid),
+                    (
+                        doc_id,
+                        clean_title,
+                        clean_source,
+                        f"conclave://task/{call.claims.task_id}",
+                        doc_all_of,
+                        doc_any_of,
+                        lid,
+                    ),
                 )
             ).fetchone()
             if inserted:

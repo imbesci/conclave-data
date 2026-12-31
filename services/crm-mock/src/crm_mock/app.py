@@ -81,7 +81,9 @@ def _change_items() -> list[dict]:
     items = [
         {
             "id": n["id"],
-            "digest": hashlib.sha256(json.dumps(n, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest(),
+            "digest": hashlib.sha256(
+                json.dumps(n, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest(),
             "acl": list(n.get("acl") or []),
             "groups": list(n.get("groups") or []),
             "excluded_groups": list(n.get("excluded_groups") or []),
@@ -108,9 +110,7 @@ def _visible(note: dict, user: str) -> bool:
 def _matches_query(note: dict, words: list[str]) -> bool:
     if not words:
         return True
-    haystack = " ".join(
-        str(note.get(k) or "") for k in ("title", "body", "client", "date")
-    ).lower()
+    haystack = " ".join(str(note.get(k) or "") for k in ("title", "body", "client", "date")).lower()
     return any(w in haystack for w in words)
 
 
@@ -150,21 +150,14 @@ def search(
     lim = max(1, min(limit, 500))
     off = max(0, offset)
     if scope == "desk":
-        # Desk/group-shared notes ONLY (explicit non-empty `groups` tag; never per-user ACL-only notes).
-        hits = [
-            n for n in _notes()
-            if n.get("groups") and _matches_query(n, words)
-        ]
+        hits = [n for n in _notes() if n.get("groups") and _matches_query(n, words)]
         page = hits[off : off + lim]
         return {"notes": page, "total": len(hits), "has_more": (off + lim) < len(hits)}
     if scope == "shared" or participants is not None:
         users = _parse_participants(participants, participants_encoding)
         if not users:
             raise HTTPException(400, "participants query parameter required for shared scope")
-        hits = [
-            n for n in _notes()
-            if all(_visible(n, u) for u in users) and _matches_query(n, words)
-        ]
+        hits = [n for n in _notes() if all(_visible(n, u) for u in users) and _matches_query(n, words)]
         page = hits[off : off + lim]
         return {
             "notes": page,
@@ -174,10 +167,7 @@ def search(
         }
     if not x_on_behalf_of:
         raise HTTPException(400, "X-On-Behalf-Of header required")
-    hits = [
-        n for n in _notes()
-        if _visible(n, x_on_behalf_of) and _matches_query(n, words)
-    ]
+    hits = [n for n in _notes() if _visible(n, x_on_behalf_of) and _matches_query(n, words)]
     page = hits[off : off + lim]
     return {"notes": page, "total": len(hits), "has_more": (off + lim) < len(hits)}
 
@@ -233,7 +223,6 @@ def create_note(body: NoteCreateIn) -> dict:
         **({"author": body.author.strip()} if body.author else {}),
         **({"_idempotency_key": idem} if idem else {}),
     }
-    # L-4: Check idempotency and append atomically under a single lock so concurrent retries never duplicate.
     with _NOTES_LOCK:
         if idem:
             for existing in _CREATED_NOTES:

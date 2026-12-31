@@ -57,9 +57,6 @@ def shared_room(core, stack):
 async def test_filters_measures_ratios_share_having_and_sorting(core, stack, shared_room, new_task):
     task = new_task(shared_room, "ana")
 
-    # 1. Multiple measures + ratio on totals + share of total over exposures in Ana+Ben room
-    # Visible exposures: Northwind (182M/250M, Transport, BB), Harbor (95M/150M, Utilities, A-), Kestrel (60M/120M, Healthcare, BBB)
-    # Meridian (400M/400M, deal-falcon) MUST be excluded!
     res = await _call(
         core,
         stack,
@@ -77,7 +74,9 @@ async def test_filters_measures_ratios_share_having_and_sorting(core, stack, sha
                 {"name": "issuers", "op": "count_distinct", "field": "issuer"},
                 {"name": "n", "op": "count"},
             ],
-            "ratios": [{"name": "util_pct", "numerator": "total_exp", "denominator": "total_lim", "multiply_by": 100}],
+            "ratios": [
+                {"name": "util_pct", "numerator": "total_exp", "denominator": "total_lim", "multiply_by": 100}
+            ],
             "share_of_total": ["total_exp"],
             "sort_by": [{"field": "total_exp", "direction": "desc"}],
         },
@@ -91,7 +90,6 @@ async def test_filters_measures_ratios_share_having_and_sorting(core, stack, sha
     assert math.isclose(rows[0]["total_exp_share"], 182_000_000 / total_visible, rel_tol=1e-6)
     assert math.isclose(sum(r["total_exp_share"] for r in rows), 1.0, rel_tol=1e-6)
 
-    # 2. Portfolio-wide ratio computed on totals (337M / 520M = 64.8077%, NOT average of per-issuer ratios 62.04%!)
     port = await _call(
         core,
         stack,
@@ -116,7 +114,6 @@ async def test_filters_measures_ratios_share_having_and_sorting(core, stack, sha
     assert math.isclose(p0["wavg_exp"], expected_wavg, rel_tol=1e-6)
     assert p0["med_exp"] == 95_000_000
 
-    # 3. Typed filters: in, between, gt, contains, is_empty, neq, having, limit
     flt = await _call(
         core,
         stack,
@@ -136,7 +133,6 @@ async def test_filters_measures_ratios_share_having_and_sorting(core, stack, sha
     assert not flt.is_error, _text(flt)
     assert [r["issuer"] for r in _body(flt)["items"]] == ["Northwind Logistics"]
 
-    # HAVING condition on totals + limit
     hv = await _call(
         core,
         stack,
@@ -155,14 +151,12 @@ async def test_filters_measures_ratios_share_having_and_sorting(core, stack, sha
         },
     )
     assert not hv.is_error, _text(hv)
-    # Harbor util = 95/150 = 0.6333, Northwind = 182/250 = 0.728, Kestrel = 0.5 (excluded by HAVING). Ascending + limit 1 -> Harbor.
     assert [r["issuer"] for r in _body(hv)["items"]] == ["Harbor Utilities"]
 
 
 async def test_history_as_of_time_series_and_compare_to(core, stack, shared_room, new_task):
     task = new_task(shared_room, "ana")
 
-    # 1. Point-in-time as_of between snapshot dates (2026-07-15 resolves to 2026-06-30 snapshots)
     asof = await _call(
         core,
         stack,
@@ -177,10 +171,13 @@ async def test_history_as_of_time_series_and_compare_to(core, stack, shared_room
     )
     assert not asof.is_error, _text(asof)
     by_issuer = {r["issuer"]: r["exp"] for r in _body(asof)["items"]}
-    assert by_issuer == {"Northwind Logistics": 152_000_000, "Harbor Utilities": 99_000_000, "Kestrel Pharma": 50_000_000}
+    assert by_issuer == {
+        "Northwind Logistics": 152_000_000,
+        "Harbor Utilities": 99_000_000,
+        "Kestrel Pharma": 50_000_000,
+    }
     assert "Meridian Foods" not in by_issuer
 
-    # 2. Quarterly time series: Q4 has Nov 30, Dec 15, Dec 31 -> must take period-end (Dec 31) without double-counting!
     ts = await _call(
         core,
         stack,
@@ -201,7 +198,6 @@ async def test_history_as_of_time_series_and_compare_to(core, stack, shared_room
         ("2026-10-01", 182_000_000),
     ]
 
-    # 3. Monthly series with date bounds
     ts_m = await _call(
         core,
         stack,
@@ -221,7 +217,6 @@ async def test_history_as_of_time_series_and_compare_to(core, stack, shared_room
         ("2026-12-01", 182_000_000),
     ]
 
-    # 4. compare_to: Dec 31 vs Mar 31 shows change and % change on measures and ratios
     cmp = await _call(
         core,
         stack,
@@ -248,10 +243,12 @@ async def test_history_as_of_time_series_and_compare_to(core, stack, shared_room
 
 
 async def test_differencing_immunity_limit_taint_and_citations(core, stack, shared_room, new_task):
-    # 1. Differencing check in shared Ana+Ben room: total(all) == total(sector != 'Consumer') because Meridian is RLS-filtered FIRST.
     t_shared = new_task(shared_room, "ana")
     all_q = await _call(
-        core, stack, t_shared, {"kind": "exposure", "measures": [{"name": "exp", "op": "sum", "field": "exposure"}]}
+        core,
+        stack,
+        t_shared,
+        {"kind": "exposure", "measures": [{"name": "exp", "op": "sum", "field": "exposure"}]},
     )
     excl_q = await _call(
         core,
@@ -265,7 +262,6 @@ async def test_differencing_immunity_limit_taint_and_citations(core, stack, shar
     )
     assert _body(all_q)["items"][0]["exp"] == _body(excl_q)["items"][0]["exp"] == 337_000_000
 
-    # 2. Citation opens cleanly via core /v1/citations with plain_query + columns + rows
     summary = _body(all_q)["summary"]
     m = re.search(r"Ref:\s*(query:exposure:[0-9a-f]+)", summary)
     assert m, summary
@@ -278,12 +274,12 @@ async def test_differencing_immunity_limit_taint_and_citations(core, stack, shar
     ev = cite.json()["evidence"]
     assert cite.json()["kind"] == "sql_aggregate"
     assert ev["plain_query"] and ev["columns"] and ev["rows"][0]["exp"] == 337_000_000
-    assert ev["query"] == {"kind": "exposure", "measures": [{"name": "exp", "op": "sum", "field": "exposure"}], "limit": 50}, (
-        "the question itself, which a widget asks again"
-    )
+    assert ev["query"] == {
+        "kind": "exposure",
+        "measures": [{"name": "exp", "op": "sum", "field": "exposure"}],
+        "limit": 50,
+    }, "the question itself, which a widget asks again"
 
-    # 3. IFC taint under HAVING / LIMIT: in Ana's personal space, Meridian (deal-falcon) is visible.
-    #    Even when `limit=1` (sorted asc -> returns Kestrel) or `having` drops Meridian, deal-falcon label MUST remain in taint!
     lbl_falcon = core.post(
         f"{stack['policy'].url}/v1/labels:intern", json={"all_of": ["credit", "deal-falcon"], "any_of": []}
     ).json()["label_id"]
@@ -303,11 +299,9 @@ async def test_differencing_immunity_limit_taint_and_citations(core, stack, shar
     )
     assert not limited.is_error, _text(limited)
     assert _body(limited)["items"][0]["issuer"] == "Kestrel Pharma"
-    # Share denominator included Meridian (total 737M), so deal-falcon label MUST be present in _meta and read_log!
     assert math.isclose(_body(limited)["items"][0]["exp_share"], 60 / 737, rel_tol=1e-6)
     assert lbl_falcon in _meta(limited)["label_ids"]
 
-    # Even a HAVING condition returning 0 rows still taints with every visible row it inspected!
     t_ana2 = new_task("personal_ana", "ana")
     empty_hv = await _call(
         core,
@@ -330,10 +324,27 @@ async def test_query_rejects_injection_and_invalid_specs(core, stack, shared_roo
         {"kind": "exposure; drop table record", "measures": [{"name": "n", "op": "count"}]},
         {"kind": "exposure", "group_by": ["issuer; select 1"], "measures": [{"name": "n", "op": "count"}]},
         {"kind": "exposure", "measures": [{"name": "bad name", "op": "count"}]},
-        {"kind": "exposure", "filters": [{"field": "exposure", "op": "contains", "value": "10"}], "measures": [{"name": "n", "op": "count"}]},
-        {"kind": "exposure", "filters": [{"field": "issuer", "op": "eq", "value": "bad\x00nul"}], "measures": [{"name": "n", "op": "count"}]},
-        {"kind": "exposure", "series_by": "month", "compare_to": "2026-06-30", "measures": [{"name": "n", "op": "count"}]},
-        {"kind": "exposure", "measures": [{"name": "s", "op": "sum", "field": "exposure"}], "ratios": [{"name": "r", "numerator": "s", "denominator": "missing"}]},
+        {
+            "kind": "exposure",
+            "filters": [{"field": "exposure", "op": "contains", "value": "10"}],
+            "measures": [{"name": "n", "op": "count"}],
+        },
+        {
+            "kind": "exposure",
+            "filters": [{"field": "issuer", "op": "eq", "value": "bad\x00nul"}],
+            "measures": [{"name": "n", "op": "count"}],
+        },
+        {
+            "kind": "exposure",
+            "series_by": "month",
+            "compare_to": "2026-06-30",
+            "measures": [{"name": "n", "op": "count"}],
+        },
+        {
+            "kind": "exposure",
+            "measures": [{"name": "s", "op": "sum", "field": "exposure"}],
+            "ratios": [{"name": "r", "numerator": "s", "denominator": "missing"}],
+        },
     ]
     for spec in bad_specs:
         r = await _call(core, stack, task, spec)
@@ -367,7 +378,11 @@ async def test_execute_query_does_not_drop_labels_on_concurrent_commit(core, sta
         adm.execute(
             """insert into record (record_id, kind, title, body, acg_all_of, acg_any_of, label_id, as_of)
                values (%s, 'exposure', 'Base', %s::jsonb, '{credit}', '{}', %s, '2026-12-31')""",
-            (r1_id, json.dumps({"issuer": "BaseCo", "sector": tag, "exposure": 100.0, "limit": 200.0}), lbl_credit),
+            (
+                r1_id,
+                json.dumps({"issuer": "BaseCo", "sector": tag, "exposure": 100.0, "limit": 200.0}),
+                lbl_credit,
+            ),
         )
 
     try:
@@ -394,13 +409,17 @@ async def test_execute_query_does_not_drop_labels_on_concurrent_commit(core, sta
                                values (%s, 'exposure', 'Secret', %s::jsonb, '{credit,deal-falcon}', '{}', %s, '2026-12-31')""",
                             (
                                 r2_id,
-                                json.dumps({"issuer": "SecretCo", "sector": tag, "exposure": 500.0, "limit": 500.0}),
+                                json.dumps(
+                                    {"issuer": "SecretCo", "sector": tag, "exposure": 500.0, "limit": 500.0}
+                                ),
                                 lbl_secret,
                             ),
                         )
                 return cur
 
-        async with labeled_tx(store_url(), [lbl_credit, lbl_secret], application_name="snapshot-test") as conn:
+        async with labeled_tx(
+            store_url(), [lbl_credit, lbl_secret], application_name="snapshot-test"
+        ) as conn:
             res = await execute_query(RaceConn(conn), spec, [lbl_credit, lbl_secret])
 
         total = res["rows"][0]["total_exp"]
@@ -466,7 +485,6 @@ async def test_series_by_agrees_with_as_of_at_every_period_end(core, stack, new_
 async def test_query_collisions_null_ratio_change_and_timeout(core, stack, new_task, monkeypatch):
     t_ana = new_task("personal_ana", "ana")
 
-    # 1. Duplicate share_of_total returns clean validation error instead of Postgres AmbiguousColumn 500.
     dup_share = await _call(
         core,
         stack,
@@ -481,7 +499,6 @@ async def test_query_collisions_null_ratio_change_and_timeout(core, stack, new_t
     )
     assert dup_share.is_error and "invalid query:" in _text(dup_share)
 
-    # 2. compare_to suffix collision returns clean validation error instead of silently overwriting prior column.
     cmp_col = await _call(
         core,
         stack,
@@ -498,7 +515,6 @@ async def test_query_collisions_null_ratio_change_and_timeout(core, stack, new_t
     )
     assert cmp_col.is_error and "invalid query:" in _text(cmp_col)
 
-    # 3. compare_to does NOT fabricate non-null change on ratios or non-additive measures when prior is NULL.
     cmp_null = await _call(
         core,
         stack,
@@ -518,11 +534,14 @@ async def test_query_collisions_null_ratio_change_and_timeout(core, stack, new_t
     )
     assert not cmp_null.is_error, _text(cmp_null)
     meridian = next(r for r in _body(cmp_null)["items"] if r["issuer"] == "Meridian Foods")
-    assert meridian["util_prior"] is None and meridian["util_pct_change"] is None and meridian["util_change"] is None
+    assert (
+        meridian["util_prior"] is None
+        and meridian["util_pct_change"] is None
+        and meridian["util_change"] is None
+    )
     assert meridian["avg_exp_prior"] is None and meridian["avg_exp_change"] is None
-    assert meridian["exp_change"] == meridian["exp"] == 400_000_000  # additive sum still reflects new exposure cleanly
+    assert meridian["exp_change"] == meridian["exp"] == 400_000_000
 
-    # 3b. Reverse case (C11): group existed in prior snapshot and exited before current -> avg_exp_change stays None.
     import os
     import uuid
 
@@ -543,7 +562,11 @@ async def test_query_collisions_null_ratio_change_and_timeout(core, stack, new_t
             admin.execute(
                 """insert into record_history (record_id, as_of, kind, title, body, label_id)
                    values (%s, '2025-12-31', 'exposure', 'Exited Co', %s, %s)""",
-                (exited_id, json.dumps({"issuer": "Exited Co", "sector": gone_sector, "exposure": 400}), credit_lid),
+                (
+                    exited_id,
+                    json.dumps({"issuer": "Exited Co", "sector": gone_sector, "exposure": 400}),
+                    credit_lid,
+                ),
             )
         spec_gone = QuerySpec.model_validate(
             {
@@ -565,7 +588,6 @@ async def test_query_collisions_null_ratio_change_and_timeout(core, stack, new_t
         with psycopg.connect(f"{BASE}/{PREFIX}_store1", autocommit=True) as admin:
             admin.execute("delete from record_history where record_id = %s", (exited_id,))
 
-    # 4. QueryCanceled (statement_timeout) surfaces as a clean tool error instead of an unhandled exception.
     import psycopg
     import store1_mcp.server as store1_server
 
@@ -624,7 +646,7 @@ async def test_store1_export_escapes_csv_formulas_and_preserves_numbers(core, st
             admin.execute(
                 """insert into record (record_id, kind, title, body, acg_all_of, acg_any_of, label_id)
                    values (%s, 'exposure', %s, %s::jsonb, '{credit}', '{}', %s)""",
-                (rec_id, f"=HYPERLINK(\"http://evil/{tag}\")", json.dumps(body), credit_lid),
+                (rec_id, f'=HYPERLINK("http://evil/{tag}")', json.dumps(body), credit_lid),
             )
         t = new_task(shared_room, "ana")
         tok = core.post(
@@ -684,7 +706,6 @@ async def test_series_by_excludes_filtered_out_records_from_periods_and_labels(s
         other_label = next(lbl for lbl in all_labels if lbl not in transport_labels)
         t_label = next(iter(transport_labels))
         try:
-            # 1. Filtered-out sector record with stricter label on a future date must not create a 2027-07-01 period.
             await conn.execute(
                 """insert into record (record_id, kind, title, body, acg_all_of, acg_any_of, label_id, as_of)
                    values ('recheck_other_sector', 'exposure', 'Energy Exp',
@@ -699,12 +720,14 @@ async def test_series_by_excludes_filtered_out_records_from_periods_and_labels(s
                            ARRAY['credit'], '{}', %s)""",
                 (other_label,),
             )
-            spec = query_engine.parse_spec({
-                "kind": "exposure",
-                "filters": [{"field": "sector", "op": "eq", "value": "Transport"}],
-                "measures": [{"op": "sum", "field": "exposure", "name": "total_exp"}],
-                "series_by": "quarter",
-            })
+            spec = query_engine.parse_spec(
+                {
+                    "kind": "exposure",
+                    "filters": [{"field": "sector", "op": "eq", "value": "Transport"}],
+                    "measures": [{"op": "sum", "field": "exposure", "name": "total_exp"}],
+                    "series_by": "quarter",
+                }
+            )
             res_with = await query_engine.execute_query(conn, spec, all_labels)
             res_without = await query_engine.execute_query(
                 conn, spec, [lbl for lbl in all_labels if lbl != other_label]
@@ -713,8 +736,6 @@ async def test_series_by_excludes_filtered_out_records_from_periods_and_labels(s
             assert "2027-07-01" not in [r["period"] for r in res_with["rows"]]
             assert other_label not in res_with["contributing_labels"]
 
-            # 2. A record that matched in Q1 (t_label) and moved to another sector in Q2 (other_label) changes Q2's
-            #    total by removing itself, so other_label MUST appear in contributing_labels for both as_of and series_by.
             await conn.execute(
                 """insert into record_history (record_id, as_of, kind, title, body, acg_all_of, acg_any_of, label_id)
                    values ('recheck_reclass', '2026-03-31', 'exposure', 'Reclass Co',
@@ -725,12 +746,14 @@ async def test_series_by_excludes_filtered_out_records_from_periods_and_labels(s
                            ARRAY['credit'], '{}', %s)""",
                 (t_label, other_label),
             )
-            asof_spec = query_engine.parse_spec({
-                "kind": "exposure",
-                "filters": [{"field": "sector", "op": "eq", "value": "Transport"}],
-                "measures": [{"op": "sum", "field": "exposure", "name": "total_exp"}],
-                "as_of": "2026-06-30",
-            })
+            asof_spec = query_engine.parse_spec(
+                {
+                    "kind": "exposure",
+                    "filters": [{"field": "sector", "op": "eq", "value": "Transport"}],
+                    "measures": [{"op": "sum", "field": "exposure", "name": "total_exp"}],
+                    "as_of": "2026-06-30",
+                }
+            )
             asof_res = await query_engine.execute_query(conn, asof_spec, all_labels)
             assert other_label in asof_res["contributing_labels"]
             series_res = await query_engine.execute_query(conn, spec, all_labels)
@@ -765,20 +788,22 @@ async def test_compare_to_additive_pct_change_matches_change_when_current_missin
                            ARRAY['credit'], '{}', %s)""",
                 (lbl, lbl),
             )
-            spec = query_engine.parse_spec({
-                "kind": "exposure",
-                "filters": [{"field": "sector", "op": "eq", "value": "RecheckExited"}],
-                "group_by": ["sector"],
-                "measures": [
-                    {"op": "sum", "field": "exposure", "name": "total_exp"},
-                    {"op": "sum", "field": "pnl", "name": "total_pnl"},
-                    {"op": "count", "name": "rec_cnt"},
-                    {"op": "count_distinct", "field": "issuer", "name": "iss_cnt"},
-                    {"op": "avg", "field": "exposure", "name": "avg_exp"},
-                ],
-                "as_of": "2026-12-31",
-                "compare_to": "2025-12-31",
-            })
+            spec = query_engine.parse_spec(
+                {
+                    "kind": "exposure",
+                    "filters": [{"field": "sector", "op": "eq", "value": "RecheckExited"}],
+                    "group_by": ["sector"],
+                    "measures": [
+                        {"op": "sum", "field": "exposure", "name": "total_exp"},
+                        {"op": "sum", "field": "pnl", "name": "total_pnl"},
+                        {"op": "count", "name": "rec_cnt"},
+                        {"op": "count_distinct", "field": "issuer", "name": "iss_cnt"},
+                        {"op": "avg", "field": "exposure", "name": "avg_exp"},
+                    ],
+                    "as_of": "2026-12-31",
+                    "compare_to": "2025-12-31",
+                }
+            )
             res = await query_engine.execute_query(conn, spec, [lbl])
             assert len(res["rows"]) == 1
             row = res["rows"][0]
@@ -875,9 +900,15 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
             row: dict = {d: k for d, k in zip(dims, key, strict=True)}
             for m in spec.measures:
                 if m.op == "count":
-                    row[m.name] = len(items) if not m.field else sum(1 for x in items if _field_val(x, m.field) is not None)
+                    row[m.name] = (
+                        len(items)
+                        if not m.field
+                        else sum(1 for x in items if _field_val(x, m.field) is not None)
+                    )
                 elif m.op == "count_distinct":
-                    row[m.name] = len({_field_val(x, m.field) for x in items if _field_val(x, m.field) is not None})
+                    row[m.name] = len(
+                        {_field_val(x, m.field) for x in items if _field_val(x, m.field) is not None}
+                    )
                 elif m.op == "weighted_avg":
                     num = 0.0
                     den = 0.0
@@ -908,7 +939,9 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
             row["row_count"] = len(items)
             for rt in spec.ratios:
                 nv, dv = row[rt.numerator], row[rt.denominator]
-                row[rt.name] = ((nv / dv) * rt.multiply_by) if (nv is not None and dv not in (None, 0)) else None
+                row[rt.name] = (
+                    ((nv / dv) * rt.multiply_by) if (nv is not None and dv not in (None, 0)) else None
+                )
             grouped.append(row)
         for sm in spec.share_of_total:
             if include_period:
@@ -918,7 +951,9 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
                         totals[row["period"]] = totals.get(row["period"], 0.0) + row[sm]
                 for row in grouped:
                     tot = totals.get(row["period"])
-                    row[f"{sm}_share"] = (row[sm] / tot) if (row[sm] is not None and tot not in (None, 0)) else None
+                    row[f"{sm}_share"] = (
+                        (row[sm] / tot) if (row[sm] is not None and tot not in (None, 0)) else None
+                    )
             else:
                 tot = sum(row[sm] for row in grouped if row[sm] is not None)
                 for row in grouped:
@@ -966,12 +1001,26 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
         """The record had a newer snapshot by that day, whatever its label: the older one no longer counts."""
         return any(h["record_id"] == rec["record_id"] and rec["as_of"] < h["as_of"] <= day for h in history)
 
-    def _eval_side(current: list[dict], history: list[dict], spec: query_engine.QuerySpec, permitted: set[int], target_as_of: str | None):
+    def _eval_side(
+        current: list[dict],
+        history: list[dict],
+        spec: query_engine.QuerySpec,
+        permitted: set[int],
+        target_as_of: str | None,
+    ):
         if target_as_of is None:
-            base = [r for r in current if r["kind"] == spec.kind and r["label_id"] in permitted and _matches(r, spec)]
+            base = [
+                r
+                for r in current
+                if r["kind"] == spec.kind and r["label_id"] in permitted and _matches(r, spec)
+            ]
             return base, {r["label_id"] for r in base}
         cutoff = dt.date.fromisoformat(target_as_of)
-        visible = [r for r in history if r["kind"] == spec.kind and r["label_id"] in permitted and r["as_of"] <= cutoff]
+        visible = [
+            r
+            for r in history
+            if r["kind"] == spec.kind and r["label_id"] in permitted and r["as_of"] <= cutoff
+        ]
         latest: dict[str, dict] = {}
         for r in visible:
             prev = latest.get(r["record_id"])
@@ -992,7 +1041,9 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
                 taint.add(snap["label_id"])
         return base, taint
 
-    def _ref_eval(current: list[dict], history: list[dict], spec: query_engine.QuerySpec, permitted: list[int]) -> tuple[list[dict], list[int]]:
+    def _ref_eval(
+        current: list[dict], history: list[dict], spec: query_engine.QuerySpec, permitted: list[int]
+    ) -> tuple[list[dict], list[int]]:
         perm = set(permitted)
         if spec.compare_to:
             cur_base, cur_taint = _eval_side(current, history, spec, perm, spec.as_of)
@@ -1020,7 +1071,9 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
                         row[f"{col}_pct_change"] = ((c0 - pv) / abs(pv)) if (pv not in (None, 0)) else None
                     else:
                         row[f"{col}_change"] = (cv - pv) if (cv is not None and pv is not None) else None
-                        row[f"{col}_pct_change"] = ((cv - pv) / abs(pv)) if (cv is not None and pv not in (None, 0)) else None
+                        row[f"{col}_pct_change"] = (
+                            ((cv - pv) / abs(pv)) if (cv is not None and pv not in (None, 0)) else None
+                        )
                 for sm in spec.share_of_total:
                     row[f"{sm}_share"] = c_row.get(f"{sm}_share")
                 row["row_count"] = c_row.get("row_count", 0)
@@ -1033,10 +1086,10 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
             end_d = dt.date.fromisoformat(spec.end_date) if spec.end_date else None
             start_d = dt.date.fromisoformat(spec.start_date) if spec.start_date else None
             visible = [
-                r for r in history
+                r
+                for r in history
                 if r["kind"] == spec.kind and r["label_id"] in perm and (end_d is None or r["as_of"] <= end_d)
             ]
-            # Latest snapshot per (period, record_id) up to end_date
             p_latest: dict[tuple[dt.date, str], tuple[dt.date, dict]] = {}
             p_first_match: dict[tuple[dt.date, str], dt.date] = {}
             for r in visible:
@@ -1050,19 +1103,21 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
                     if fm is None or r["as_of"] < fm:
                         p_first_match[key] = r["as_of"]
             p_latest = {
-                k: (p_end, r) for k, (p_end, r) in p_latest.items()
+                k: (p_end, r)
+                for k, (p_end, r) in p_latest.items()
                 if not _replaced_by(history, r, min(p_end, end_d) if end_d else p_end)
             }
             driven: dict[dt.date, dt.date] = {}
             for (p_start, _rid), (p_end, rec) in p_latest.items():
                 if _matches(rec, spec):
                     driven[p_start] = p_end
-            # Every period from the first to the last of those, but none still to come unless it has a snapshot itself.
             periods: dict[dt.date, dt.date] = {}
             day = min(driven, default=dt.date.max)
             while driven and day <= max(driven):
                 p_start, p_end = _period_bounds(day, grain)
-                if (start_d is None or p_end >= start_d) and (p_start in driven or p_start <= dt.date.today()):
+                if (start_d is None or p_end >= start_d) and (
+                    p_start in driven or p_start <= dt.date.today()
+                ):
                     periods[p_start] = p_end
                 day = p_end + dt.timedelta(days=1)
             first_match: dict[str, dt.date] = {}
@@ -1090,7 +1145,11 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
                     elif rid in first_match and first_match[rid] < rec["as_of"]:
                         taint.add(rec["label_id"])
             for (p_start, rid), (_p_end, rec) in p_latest.items():
-                if p_start not in periods and (p_start, rid) in p_first_match and p_first_match[(p_start, rid)] < rec["as_of"]:
+                if (
+                    p_start not in periods
+                    and (p_start, rid) in p_first_match
+                    and p_first_match[(p_start, rid)] < rec["as_of"]
+                ):
                     taint.add(rec["label_id"])
             enr = [r for r in _agg_rows(base, spec, True) if _pass_having(r, spec)]
             return _sort_rows(enr, spec, True), sorted(taint)
@@ -1117,7 +1176,6 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
     url = f"{BASE}/{PREFIX}_store1"
     async with await psycopg.AsyncConnection.connect(url, row_factory=dict_row) as conn:
         try:
-            # Build a self-contained mixed-label dataset using kind='position' isolated in an uncommitted tx.
             await conn.execute("delete from record_history where kind = 'position'")
             await conn.execute("delete from record where kind = 'position'")
             labels = [101, 102, 103, 104]
@@ -1137,14 +1195,11 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
             ]
             history_rows: list[dict] = []
             current_rows: list[dict] = []
-            # 16 synthetic records with mixed labels, including reclassifications across dates & same-quarter switches
             for i in range(16):
                 rid = f"gen_pos_{i:02d}"
-                # Choose 1..4 distinct dates; put record 15 solely on 2027-09-30 in Energy with label 104 (phantom-period probe)
                 if i == 15:
                     rec_dates = [dt.date(2027, 9, 30)]
                 elif i == 14:
-                    # Same-quarter match -> non-match transition with distinct labels
                     rec_dates = [dt.date(2026, 4, 15), dt.date(2026, 6, 30)]
                 else:
                     rec_dates = sorted(rng.sample(dates[:-1], rng.randint(1, 4)))
@@ -1164,7 +1219,9 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
                         "sector": sec,
                         "issuer": f"Issuer_{i % 7}",
                         "desk": desks[(i + step) % len(desks)],
-                        "notional": None if (i == 3 and step == 0) else float(rng.choice([0, 25, 50, 100, 150, 200])),
+                        "notional": None
+                        if (i == 3 and step == 0)
+                        else float(rng.choice([0, 25, 50, 100, 150, 200])),
                         "pnl": float(rng.choice([-30, -10, 0, 15, 40])),
                         "limit": float(rng.choice([0, 100, 200, 300])),
                     }
@@ -1221,25 +1278,43 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
                     {"name": "avg_pnl", "op": "avg", "field": "pnl"},
                     {"name": "cnt", "op": "count"},
                 ]
-                extra_m = rng.choice([
-                    {"name": "wavg_pnl", "op": "weighted_avg", "field": "pnl", "weight_field": "notional"},
-                    {"name": "med_not", "op": "median", "field": "notional"},
-                    {"name": "min_not", "op": "min", "field": "notional"},
-                    {"name": "max_not", "op": "max", "field": "notional"},
-                    {"name": "dist_iss", "op": "count_distinct", "field": "issuer"},
-                ])
+                extra_m = rng.choice(
+                    [
+                        {
+                            "name": "wavg_pnl",
+                            "op": "weighted_avg",
+                            "field": "pnl",
+                            "weight_field": "notional",
+                        },
+                        {"name": "med_not", "op": "median", "field": "notional"},
+                        {"name": "min_not", "op": "min", "field": "notional"},
+                        {"name": "max_not", "op": "max", "field": "notional"},
+                        {"name": "dist_iss", "op": "count_distinct", "field": "issuer"},
+                    ]
+                )
                 measures.append(extra_m)
                 raw: dict = {"kind": "position", "filters": flts, "group_by": grp, "measures": measures}
                 if q_idx % 3 == 0:
-                    raw["ratios"] = [{"name": "pnl_rate", "numerator": "avg_pnl", "denominator": "tot_not", "multiply_by": 100}]
+                    raw["ratios"] = [
+                        {
+                            "name": "pnl_rate",
+                            "numerator": "avg_pnl",
+                            "denominator": "tot_not",
+                            "multiply_by": 100,
+                        }
+                    ]
                 if q_idx % 4 == 0 and grp:
                     raw["share_of_total"] = ["tot_not"]
                 if q_idx % 4 == 1:
-                    raw["having"] = [rng.choice([
-                        {"measure": "tot_not", "op": "gte", "value": 120},
-                        {"measure": "cnt", "op": "gte", "value": 2},
-                        {"measure": "avg_pnl", "op": "gt", "value": 0},
-                    ])]
+                    raw["having"] = [
+                        rng.choice(
+                            [
+                                {"measure": "tot_not", "op": "gte", "value": 120},
+                                {"measure": "cnt", "op": "gte", "value": 2},
+                                {"measure": "avg_pnl", "op": "gt", "value": 0},
+                            ]
+                        )
+                    ]
                 if mode == "as_of":
                     raw["as_of"] = rng.choice(["2026-03-31", "2026-06-30", "2026-12-31"])
                 elif mode == "series_quarter":
@@ -1257,7 +1332,6 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
                         raw["as_of"] = "2026-12-31"
                     raw["compare_to"] = rng.choice(["2025-12-31", "2026-06-30"])
 
-                # Deterministic sort tie-broken by group dims / period so SQL and Python order agree on ties.
                 primary_sort = "tot_not_change" if (mode == "compare_to" and q_idx % 3 == 1) else "tot_not"
                 sorts = [{"field": primary_sort, "direction": rng.choice(["asc", "desc"])}]
                 if raw.get("series_by"):
@@ -1271,13 +1345,24 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
                 got = await query_engine.execute_query(conn, spec, perm)
                 exp_rows, exp_labels = _ref_eval(current_rows, history_rows, spec, perm)
 
-                assert got["contributing_labels"] == exp_labels, (q_idx, raw, perm, got["contributing_labels"], exp_labels)
+                assert got["contributing_labels"] == exp_labels, (
+                    q_idx,
+                    raw,
+                    perm,
+                    got["contributing_labels"],
+                    exp_labels,
+                )
                 assert _rows_close(got["rows"], exp_rows), (q_idx, raw, perm, got["rows"], exp_rows)
 
-                # Direct subset non-interference: stripping ALL labels outside contributing_labels must yield identical rows!
                 stripped = await query_engine.execute_query(conn, spec, got["contributing_labels"])
                 assert _rows_close(stripped["rows"], got["rows"]), (
-                    "Non-interference violated", q_idx, raw, perm, got["contributing_labels"], got["rows"], stripped["rows"]
+                    "Non-interference violated",
+                    q_idx,
+                    raw,
+                    perm,
+                    got["contributing_labels"],
+                    got["rows"],
+                    stripped["rows"],
                 )
                 queries_checked += 1
                 if got["rows"]:
@@ -1287,10 +1372,14 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
                 if raw.get("having") and not got["rows"] and got["contributing_labels"]:
                     having_dropped += 1
 
-            assert queries_checked == 120 and non_empty_checked > 50 and stripped_checked > 25 and having_dropped >= 3
+            assert (
+                queries_checked == 120
+                and non_empty_checked > 50
+                and stripped_checked > 25
+                and having_dropped >= 3
+            )
         finally:
             await conn.rollback()
-
 
 
 async def test_a19_a_cut_result_says_that_there_is_more(core, stack, shared_room, new_task):
@@ -1349,10 +1438,12 @@ async def test_an_old_open_figure_never_stands_in_for_a_newer_hidden_one(positio
     steps = [("falcon", "2026-06-30", 100, room), ("falcon", "2026-09-15", 500, wall)]
     steps += [("harbor", d, 50, room) for d in ("2026-06-30", "2026-09-30", "2026-12-31")]
     for rid, day, notional, label in steps:
-        await conn.execute(_HISTORY, (rid, day, rid, json.dumps({"issuer": rid, "notional": notional}), label))
+        await conn.execute(
+            _HISTORY, (rid, day, rid, json.dumps({"issuer": rid, "notional": notional}), label)
+        )
 
     assert (await _positions(conn, [room], as_of="2026-06-30"))["rows"][0]["total"] == 150
-    assert (await _positions(conn, [room], as_of="2026-09-14"))["rows"][0]["total"] == 150  # still open the day before
+    assert (await _positions(conn, [room], as_of="2026-09-14"))["rows"][0]["total"] == 150
     later = await _positions(conn, [room], as_of="2026-12-31")
     assert (later["rows"][0]["total"], later["contributing_labels"]) == (50, [room])
     assert (await _positions(conn, [room, wall], as_of="2026-12-31"))["rows"][0]["total"] == 550
@@ -1361,13 +1452,14 @@ async def test_an_old_open_figure_never_stands_in_for_a_newer_hidden_one(positio
     assert (moved["total"], moved["total_prior"], moved["total_change"]) == (50, 150, -100)
 
     async def series(grain, **extra):
-        return {r["period"]: r["total"] for r in (await _positions(conn, [room], series_by=grain, **extra))["rows"]}
+        return {
+            r["period"]: r["total"]
+            for r in (await _positions(conn, [room], series_by=grain, **extra))["rows"]
+        }
 
     assert await series("quarter") == {"2026-04-01": 150, "2026-07-01": 50, "2026-10-01": 50}
-    # A series that ends before the move doesn't say that something changed afterwards.
     assert await series("quarter", end_date="2026-09-14") == {"2026-04-01": 150}
 
-    # Moved back into the open: it counts again from that day. Taken out of the history: the older one runs on.
     await conn.execute(_HISTORY, ("falcon", "2026-12-01", "falcon", json.dumps({"notional": 70}), room))
     assert (await _positions(conn, [room], as_of="2026-12-31"))["rows"][0]["total"] == 120
     await conn.execute("delete from record_history where record_id = 'falcon' and as_of > '2026-06-30'")
@@ -1383,7 +1475,9 @@ async def test_a_series_lists_the_periods_in_which_nothing_new_was_booked(positi
     steps = [("a", "2026-03-31", 100, room), ("a", "2026-06-30", 120, room), ("a", "2026-10-31", 150, room)]
     steps += [("b", "2026-03-31", 200, room), ("c", "2026-03-31", 300, room), ("c", "2026-09-30", 50, wall)]
     for rid, day, notional, label in steps:
-        await conn.execute(_HISTORY, (rid, day, rid, json.dumps({"issuer": rid, "notional": notional}), label))
+        await conn.execute(
+            _HISTORY, (rid, day, rid, json.dumps({"issuer": rid, "notional": notional}), label)
+        )
 
     async def series(grain, permitted=(room,), **extra):
         res = await _positions(conn, list(permitted), series_by=grain, **extra)
@@ -1391,29 +1485,43 @@ async def test_a_series_lists_the_periods_in_which_nothing_new_was_booked(positi
 
     months = {"2026-04-01": 600, "2026-05-01": 600, "2026-06-01": 620, "2026-07-01": 620, "2026-08-01": 620}
     months |= {"2026-09-01": 320, "2026-10-01": 350}
-    # Nothing before the first snapshot and nothing after the last one the room can see.
     assert await series("month") == {"2026-03-01": 600, **months}
-    assert await series("month", start_date="2026-01-01", end_date="2026-12-15") == {"2026-03-01": 600, **months}
+    assert await series("month", start_date="2026-01-01", end_date="2026-12-15") == {
+        "2026-03-01": 600,
+        **months,
+    }
     assert await series("month", start_date="2026-04-10", end_date="2026-10-31") == months
-    assert await series("quarter") == {"2026-01-01": 600, "2026-04-01": 620, "2026-07-01": 320, "2026-10-01": 350}
+    assert await series("quarter") == {
+        "2026-01-01": 600,
+        "2026-04-01": 620,
+        "2026-07-01": 320,
+        "2026-10-01": 350,
+    }
     for period, total in months.items():
         first = dt.date.fromisoformat(period)
         last = first.replace(day=calendar.monthrange(first.year, first.month)[1]).isoformat()
         assert (await _positions(conn, [room], as_of=last))["rows"][0]["total"] == total
 
-    # The last snapshot is hidden: the series stops where it would without it, and says nothing of it.
     await conn.execute(_HISTORY, ("d", "2026-11-30", "d", json.dumps({"notional": 1}), wall))
     hidden = await _positions(conn, [room], series_by="month")
     assert [r["period"] for r in hidden["rows"]] == ["2026-03-01", *months]
     assert hidden["contributing_labels"] == [room]
-    assert "Periods after the latest new snapshot, or still to come without one, are not listed" in hidden["plain_query"]
+    assert (
+        "Periods after the latest new snapshot, or still to come without one, are not listed"
+        in hidden["plain_query"]
+    )
 
-    # A record that no longer matches the filter leaves no row behind; the periods it did match all have one.
     only_c = {"filters": [{"field": "issuer", "op": "eq", "value": "c"}]}
     assert await series("month", **only_c) == {"2026-03-01": 300}
     assert await series("month", (room, wall), **only_c) == {
-        "2026-03-01": 300, "2026-04-01": 300, "2026-05-01": 300, "2026-06-01": 300, "2026-07-01": 300, "2026-08-01": 300, "2026-09-01": 50,
-    }  # fmt: skip
+        "2026-03-01": 300,
+        "2026-04-01": 300,
+        "2026-05-01": 300,
+        "2026-06-01": 300,
+        "2026-07-01": 300,
+        "2026-08-01": 300,
+        "2026-09-01": 50,
+    }
 
     cut = await _positions(conn, [room], series_by="month", limit=7)
     assert len(cut["rows"]) == 7 and "Only the first 7 rows are shown; there are more" in cut["plain_query"]
@@ -1429,7 +1537,9 @@ async def test_a_series_does_not_fill_in_periods_that_are_still_to_come(position
     for day in days:
         await conn.execute(_HISTORY, ("a", day, "a", json.dumps({"notional": 10}), room))
     rows = (await _positions(conn, [room], series_by="day"))["rows"]
-    assert [r["period"] for r in rows] == [str(days[0] + dt.timedelta(days=n)) for n in range(4)] + [str(days[1])]
+    assert [r["period"] for r in rows] == [str(days[0] + dt.timedelta(days=n)) for n in range(4)] + [
+        str(days[1])
+    ]
 
 
 async def test_the_date_a_snapshot_was_replaced_is_kept_for_any_order_and_filled_in_for_old_rows(positions):
@@ -1438,25 +1548,36 @@ async def test_the_date_a_snapshot_was_replaced_is_kept_for_any_order_and_filled
     conn = positions
 
     async def dates():
-        rows = await (await conn.execute("select as_of, superseded_on from record_history where record_id = 'x' order by 1")).fetchall()
+        rows = await (
+            await conn.execute(
+                "select as_of, superseded_on from record_history where record_id = 'x' order by 1"
+            )
+        ).fetchall()
         return [(str(r["as_of"]), r["superseded_on"] and str(r["superseded_on"])) for r in rows]
 
-    # As the loader, which row-level security applies to.
     await conn.execute("set local role conclave_ingest")
     for day in ("2026-03-01", "2026-01-01", "2026-02-01"):
         await conn.execute(_HISTORY, ("x", day, "x", "{}", 1))
     linked = [("2026-01-01", "2026-02-01"), ("2026-02-01", "2026-03-01"), ("2026-03-01", None)]
     assert await dates() == linked
-    await conn.execute("update record_history set as_of = '2026-04-01' where record_id = 'x' and as_of = '2026-02-01'")
+    await conn.execute(
+        "update record_history set as_of = '2026-04-01' where record_id = 'x' and as_of = '2026-02-01'"
+    )
     assert await dates() == [("2026-01-01", "2026-03-01"), ("2026-03-01", "2026-04-01"), ("2026-04-01", None)]
-    await conn.execute("update record_history set as_of = '2026-02-01' where record_id = 'x' and as_of = '2026-04-01'")
+    await conn.execute(
+        "update record_history set as_of = '2026-02-01' where record_id = 'x' and as_of = '2026-04-01'"
+    )
     await conn.execute("reset role")
 
     await conn.execute("update record_history set superseded_on = null")
-    migration = resources.files("store1_mcp").joinpath("migrations/0007_history_superseded_on.sql").read_text()
+    migration = (
+        resources.files("store1_mcp").joinpath("migrations/0007_history_superseded_on.sql").read_text()
+    )
     await conn.execute(migration)
     assert await dates() == linked
-    forced = await (await conn.execute("select relforcerowsecurity from pg_class where relname = 'record_history'")).fetchone()
+    forced = await (
+        await conn.execute("select relforcerowsecurity from pg_class where relname = 'record_history'")
+    ).fetchone()
     assert forced["relforcerowsecurity"] is True
 
 
@@ -1466,18 +1587,27 @@ async def test_a_figure_written_as_text_counts_and_one_that_is_no_number_is_name
     for rid, notional in figures.items():
         body = json.dumps({"issuer": rid, "notional": notional, "pnl": 1})
         await conn.execute(
-            "insert into record (record_id, kind, title, body, label_id) values (%s, 'position', %s, %s, %s)", (rid, rid, body, room)
+            "insert into record (record_id, kind, title, body, label_id) values (%s, 'position', %s, %s, %s)",
+            (rid, rid, body, room),
         )
         await conn.execute(_HISTORY, (rid, "2026-06-30", rid, body, room))
     for extra in ({}, {"as_of": "2026-12-31"}, {"series_by": "quarter"}, {"compare_to": "2026-06-30"}):
         res = await _positions(conn, [room], **extra)
         assert res["rows"][0]["total"] == 450.5
-        assert "Not in the figures: 4 of 7 matching records have no usable notional figure." in res["plain_query"]
+        assert (
+            "Not in the figures: 4 of 7 matching records have no usable notional figure."
+            in res["plain_query"]
+        )
         assert res["evidence"]["missing"] == {"notional": 4}
     big = await _positions(conn, [room], filters=[{"field": "notional", "op": "gte", "value": 200}])
     assert big["rows"][0]["total"] == 250.5 and "Not in the figures" not in big["plain_query"]
-    assert "Not in" not in (await _positions(conn, [room], measures=[{"name": "p", "op": "sum", "field": "pnl"}]))["plain_query"]
-    assert "Not in" not in (await _positions(conn, [9999]))["plain_query"]  # nothing about records the room can't see
+    assert (
+        "Not in"
+        not in (await _positions(conn, [room], measures=[{"name": "p", "op": "sum", "field": "pnl"}]))[
+            "plain_query"
+        ]
+    )
+    assert "Not in" not in (await _positions(conn, [9999]))["plain_query"]
 
 
 async def test_the_simple_sum_says_how_many_figures_it_left_out(core, stack, shared_room, new_task):
@@ -1495,12 +1625,21 @@ async def test_the_simple_sum_says_how_many_figures_it_left_out(core, stack, sha
                     "insert into record (record_id, kind, title, body, label_id) values (%s, 'exposure', %s, %s, %s)",
                     (rid, rid, json.dumps({"issuer": "Text Co", "exposure": value}), label),
                 )
-            res = await call(core, stack, new_task(shared_room, "ana"), "store1.aggregate",
-                             {"kind": "exposure", "sum_field": "exposure", "group_by": "issuer"})  # fmt: skip
+            res = await call(
+                core,
+                stack,
+                new_task(shared_room, "ana"),
+                "store1.aggregate",
+                {"kind": "exposure", "sum_field": "exposure", "group_by": "issuer"},
+            )
         finally:
             admin.execute("delete from record where record_id like 'txt-%'")
     groups = {g["group"]: g for g in items(res)["items"]}
-    assert (groups["Text Co"]["total"], groups["Text Co"]["count"], groups["Text Co"]["missing"]) == (250, 2, 1)
+    assert (groups["Text Co"]["total"], groups["Text Co"]["count"], groups["Text Co"]["missing"]) == (
+        250,
+        2,
+        1,
+    )
     assert all("missing" not in g for name, g in groups.items() if name != "Text Co")
 
 

@@ -34,7 +34,6 @@ def _max_event_id() -> int:
 
 @pytest.mark.asyncio
 async def test_seed_reports_only_new_and_modified_records_and_documents(stack, tmp_path, monkeypatch):
-    # Re-running the seed on identical data emits nothing.
     seed_dir = tmp_path / "seed"
     (seed_dir / "docs").mkdir(parents=True)
     rec_id = f"rec-change-{uuid.uuid4().hex[:6]}"
@@ -88,14 +87,12 @@ async def test_seed_reports_only_new_and_modified_records_and_documents(stack, t
         assert doc_ev["kind"] == "document.added"
         assert doc_ev["label_ids"] == rec_ev["label_ids"]
 
-        # Second identical run emits zero new events.
         after_first = _max_event_id()
         with httpx.Client(headers=_headers(), timeout=30) as cli:
             seed_store1(targets, cli)
             seed_docs(targets, cli)
         assert _core_events(after_first) == []
 
-        # Modifying both emits 'changed' and 'document.changed'.
         (seed_dir / "store1.json").write_text(
             json.dumps(
                 {
@@ -104,7 +101,11 @@ async def test_seed_reports_only_new_and_modified_records_and_documents(stack, t
                             "record_id": rec_id,
                             "kind": "exposure",
                             "title": "Northwind Logistics term loan",
-                            "body": {"issuer": "Northwind Logistics", "headroom": 9.1, "summary": secret_body},
+                            "body": {
+                                "issuer": "Northwind Logistics",
+                                "headroom": 9.1,
+                                "summary": secret_body,
+                            },
                             "label": {"all_of": ["credit"], "any_of": []},
                         }
                     ]
@@ -134,13 +135,21 @@ async def test_seed_reports_only_new_and_modified_records_and_documents(stack, t
             conn.execute("delete from document where doc_id = %s", (doc_id,))
 
 
-def test_a_seed_that_cannot_reach_core_stores_nothing_and_reports_it_all_next_time(stack, tmp_path, monkeypatch):
+def test_a_seed_that_cannot_reach_core_stores_nothing_and_reports_it_all_next_time(
+    stack, tmp_path, monkeypatch
+):
     seed_dir = tmp_path / "seed"
     (seed_dir / "docs").mkdir(parents=True)
     tag = uuid.uuid4().hex[:6]
     rec_id, doc_id = f"rec-late-{tag}", f"doc-late-{tag}"
     label = {"all_of": ["credit"], "any_of": []}
-    record = {"record_id": rec_id, "kind": "exposure", "title": "Late loan", "body": {"issuer": "Late Co"}, "label": label}
+    record = {
+        "record_id": rec_id,
+        "kind": "exposure",
+        "title": "Late loan",
+        "body": {"issuer": "Late Co"},
+        "label": label,
+    }
     (seed_dir / "store1.json").write_text(json.dumps({"records": [record]}))
     (seed_dir / "docs" / f"{doc_id}.md").write_text(
         f"---\ndoc_id: {doc_id}\ntitle: Late note\nsource: credit-research\nlabel: {json.dumps(label)}\n---\nLate text\n"
@@ -174,7 +183,6 @@ async def test_direct_sql_changes_in_store1_and_docs_are_polled_without_content(
     credit_label = await s1_core.intern_label(all_of=["credit"])
     consumer_tag = uuid.uuid4().hex[:6]
 
-    # First poll initializes cursors at the tail without replaying historic seed rows.
     assert await poll_store1_changes(s1_core, os.environ["STORE1_URL"], consumer=f"s1-{consumer_tag}") == 0
     assert await poll_docs_changes(docs_core, os.environ["DOCS_URL"], consumer=f"docs-{consumer_tag}") == 0
 
@@ -190,7 +198,12 @@ async def test_direct_sql_changes_in_store1_and_docs_are_polled_without_content(
                 insert into record (record_id, kind, title, body, acg_all_of, acg_any_of, label_id)
                 values (%s, 'exposure', %s, %s::jsonb, array['credit'], '{}', %s)
                 """,
-                (rec_id, canary, json.dumps({"issuer": "Northwind", "headroom": 8.5, "secret": canary}), credit_label),
+                (
+                    rec_id,
+                    canary,
+                    json.dumps({"issuer": "Northwind", "headroom": 8.5, "secret": canary}),
+                    credit_label,
+                ),
             )
             conn.execute(
                 "update record set body = %s::jsonb where record_id = %s",
@@ -211,12 +224,19 @@ async def test_direct_sql_changes_in_store1_and_docs_are_polled_without_content(
                 (f"{doc_id}#0", doc_id, canary, vec, credit_label),
             )
 
-        assert await poll_store1_changes(s1_core, os.environ["STORE1_URL"], consumer=f"s1-{consumer_tag}") == 1
-        assert await poll_docs_changes(docs_core, os.environ["DOCS_URL"], consumer=f"docs-{consumer_tag}") == 1
+        assert (
+            await poll_store1_changes(s1_core, os.environ["STORE1_URL"], consumer=f"s1-{consumer_tag}") == 1
+        )
+        assert (
+            await poll_docs_changes(docs_core, os.environ["DOCS_URL"], consumer=f"docs-{consumer_tag}") == 1
+        )
 
-        # Polling again with no new changes emits nothing.
-        assert await poll_store1_changes(s1_core, os.environ["STORE1_URL"], consumer=f"s1-{consumer_tag}") == 0
-        assert await poll_docs_changes(docs_core, os.environ["DOCS_URL"], consumer=f"docs-{consumer_tag}") == 0
+        assert (
+            await poll_store1_changes(s1_core, os.environ["STORE1_URL"], consumer=f"s1-{consumer_tag}") == 0
+        )
+        assert (
+            await poll_docs_changes(docs_core, os.environ["DOCS_URL"], consumer=f"docs-{consumer_tag}") == 0
+        )
 
         evs = _core_events(before)
         assert canary not in json.dumps(evs)
@@ -228,17 +248,16 @@ async def test_direct_sql_changes_in_store1_and_docs_are_polled_without_content(
             for e in evs
         )
         assert any(
-            e["kind"] == "document.added"
-            and e["ref_id"] == doc_id
-            and e["label_ids"] == [credit_label]
+            e["kind"] == "document.added" and e["ref_id"] == doc_id and e["label_ids"] == [credit_label]
             for e in evs
         )
 
-        # Updating a chunk triggers document.changed.
         after_add = _max_event_id()
         with psycopg.connect(f"{BASE}/{PREFIX}_docs", autocommit=True) as conn:
             conn.execute("update chunk set text = 'revised passage' where chunk_id = %s", (f"{doc_id}#0",))
-        assert await poll_docs_changes(docs_core, os.environ["DOCS_URL"], consumer=f"docs-{consumer_tag}") == 1
+        assert (
+            await poll_docs_changes(docs_core, os.environ["DOCS_URL"], consumer=f"docs-{consumer_tag}") == 1
+        )
         evs_chunk = _core_events(after_add)
         assert any(e["kind"] == "document.changed" and e["ref_id"] == doc_id for e in evs_chunk)
     finally:
@@ -250,7 +269,9 @@ async def test_direct_sql_changes_in_store1_and_docs_are_polled_without_content(
 
 
 @pytest.mark.asyncio
-async def test_crm_change_watcher_reports_added_and_modified_notes_without_content(stack, tmp_path, monkeypatch):
+async def test_crm_change_watcher_reports_added_and_modified_notes_without_content(
+    stack, tmp_path, monkeypatch
+):
     crm_file = tmp_path / "crm.json"
     canary = "PRIVATE_CRM_NOTE_TEXT"
     initial = {
@@ -269,14 +290,13 @@ async def test_crm_change_watcher_reports_added_and_modified_notes_without_conte
     monkeypatch.setenv("CRM_DATA", str(crm_file))
 
     crm_client = CrmClient(base=stack["crm-mock"].url)
-    # /api/changes never exposes titles or bodies.
     meta = await crm_client.list_changes()
     assert canary not in json.dumps(meta)
     assert [m["id"] for m in meta] == ["crm-existing"]
 
     crm_core = CoreClient("crm", session_url=stack["session"].url, policy_url=stack["policy"].url)
     watcher = CrmChangeWatcher(crm_core, crm_client)
-    assert await watcher.poll() == 0  # baseline snapshot
+    assert await watcher.poll() == 0
 
     before = _max_event_id()
     updated = {
@@ -313,14 +333,12 @@ async def test_data_events_wake_only_authorized_monitors(stack, core):
     credit_label = await docs_core.intern_label(all_of=["credit"])
     equities_label = await docs_core.intern_label(all_of=["equities"])
 
-    # Drain any events from earlier tests/seeding before creating the two test monitors.
     from session_svc.app import db as core_db
     from session_svc.jobs import run_job
 
     run_job(core_db, "monitor-events")
     assert await poll_docs_changes(docs_core, os.environ["DOCS_URL"], consumer=f"e2e-{tag}") == 0
 
-    # Create a monitor in div-credit (has credit label) and div-equities (lacks credit label).
     sess = stack["session"].url
     m_credit = core.post(
         f"{sess}/v1/spaces/div-credit/monitors",
@@ -350,8 +368,6 @@ async def test_data_events_wake_only_authorized_monitors(stack, core):
     assert m_eq.status_code == 201, m_eq.text
     me_id = m_eq.json()["monitor_id"]
 
-    # Insert a credit-only document directly into docs DB and poll.
-
     doc_id = f"doc-e2e-{tag}"
     try:
         with psycopg.connect(f"{BASE}/{PREFIX}_docs", autocommit=True) as conn:
@@ -366,8 +382,12 @@ async def test_data_events_wake_only_authorized_monitors(stack, core):
         run_job(core_db, "monitor-events")
 
         with psycopg.connect(f"{BASE}/{PREFIX}_core", row_factory=psycopg.rows.dict_row) as conn:
-            mc = conn.execute("select pending, event_due_at from monitor where monitor_id = %s", (mc_id,)).fetchone()
-            me = conn.execute("select pending, event_due_at from monitor where monitor_id = %s", (me_id,)).fetchone()
+            mc = conn.execute(
+                "select pending, event_due_at from monitor where monitor_id = %s", (mc_id,)
+            ).fetchone()
+            me = conn.execute(
+                "select pending, event_due_at from monitor where monitor_id = %s", (me_id,)
+            ).fetchone()
         assert mc["event_due_at"] is not None
         assert any(p["doc_id"] == doc_id for p in mc["pending"])
         assert me["event_due_at"] is None
@@ -406,7 +426,6 @@ async def test_store1_change_poller_handles_slow_concurrent_transaction(core, st
             )
             fast.commit()
 
-            # Poller runs while `slow` is still uncommitted: must hold back behind xmin rather than skipping `slow`.
             await poll_store1_changes(core_client, store1_reader_url, consumer=consumer)
 
             slow.commit()
@@ -414,7 +433,6 @@ async def test_store1_change_poller_handles_slow_concurrent_transaction(core, st
 
         seen_store1 = {e["ref_id"] for e in _core_events(before_ev) if e["kind"] == "data.changed"}
         assert {slow_rec, fast_rec} <= seen_store1
-        # A subsequent poll emits nothing again.
         assert await poll_store1_changes(core_client, store1_reader_url, consumer=consumer) == 0
     finally:
         with psycopg.connect(store1_admin_url, autocommit=True) as conn:
@@ -482,11 +500,17 @@ async def test_change_log_upgrade_drains_existing_rows_without_skip_or_duplicate
             key=lambda f: f.name,
         )
         with psycopg.connect(db_url, autocommit=True) as conn:
-            conn.execute("create table if not exists schema_migration (name text primary key, applied_at timestamptz default now())")
+            conn.execute(
+                "create table if not exists schema_migration (name text primary key, applied_at timestamptz default now())"
+            )
             for f in files:
                 if f.name >= stop_before:
                     break
-                sql = f.read_text().replace("{reader}", "conclave_mcp_reader").replace("{ingest}", "conclave_ingest")
+                sql = (
+                    f.read_text()
+                    .replace("{reader}", "conclave_mcp_reader")
+                    .replace("{ingest}", "conclave_ingest")
+                )
                 with conn.transaction():
                     conn.execute(sql)
                     conn.execute("insert into schema_migration (name) values (%s)", (f.name,))
@@ -499,11 +523,9 @@ async def test_change_log_upgrade_drains_existing_rows_without_skip_or_duplicate
         s1_reader = f"postgresql://conclave_mcp_reader@{host}/{s1_db}"
         d_reader = f"postgresql://conclave_mcp_reader@{host}/{d_db}"
 
-        # 1. Apply pre-upgrade migrations only (before 0006 / 0005 txid migration).
         _apply_upto(s1_admin, "store1_mcp", "0006_")
         _apply_upto(d_admin, "docs_mcp", "0005_")
 
-        # 2. Populate pre-upgrade rows: row 1 already handled by cursor, row 2 still pending!
         with psycopg.connect(s1_admin, autocommit=True) as conn:
             conn.execute(
                 "insert into record (record_id, kind, title, body, label_id) values (%s, 'exposure', 'Done', '{}', %s)",
@@ -534,7 +556,6 @@ async def test_change_log_upgrade_drains_existing_rows_without_skip_or_duplicate
                 (f"doc-pending-{tag}", credit_lid),
             )
 
-        # 3. Run normal upgrade migrations + insert post-upgrade rows.
         assert apply_migrations(s1_admin, "store1_mcp")[0] == "0006_change_order.sql"
         assert apply_migrations(d_admin, "docs_mcp")[0] == "0005_change_order.sql"
 
@@ -549,7 +570,6 @@ async def test_change_log_upgrade_drains_existing_rows_without_skip_or_duplicate
                 (f"doc-after-{tag}", credit_lid),
             )
 
-        # 4. Poll with the pre-upgrade consumers: pending + after are emitted once; done is NEVER sent twice!
         before = _max_event_id()
         s1_core = CoreClient("store1", session_url=stack["session"].url, policy_url=stack["policy"].url)
         docs_core = CoreClient("docs", session_url=stack["session"].url, policy_url=stack["policy"].url)
@@ -570,28 +590,42 @@ async def test_change_log_upgrade_drains_existing_rows_without_skip_or_duplicate
 
 
 @pytest.mark.asyncio
-async def test_crm_change_watcher_persists_across_restarts_and_deduplicates_replicas(stack, tmp_path, monkeypatch):
+async def test_crm_change_watcher_persists_across_restarts_and_deduplicates_replicas(
+    stack, tmp_path, monkeypatch
+):
     """CRM watcher persists seen digests in Postgres so restarts catch downtime edits and two replicas never double-emit."""
     import asyncio
 
     tag = uuid.uuid4().hex[:6]
     consumer = f"crm-persist-{tag}"
     crm_file = tmp_path / "crm.json"
-    n1 = {"id": f"crm-r1-{tag}", "client": "Northwind", "title": "Init", "date": "2026-10-01", "body": "v1", "groups": ["credit"]}
+    n1 = {
+        "id": f"crm-r1-{tag}",
+        "client": "Northwind",
+        "title": "Init",
+        "date": "2026-10-01",
+        "body": "v1",
+        "groups": ["credit"],
+    }
     crm_file.write_text(json.dumps({"notes": [n1]}))
     monkeypatch.setenv("CRM_DATA", str(crm_file))
 
     crm_client = CrmClient(base=stack["crm-mock"].url)
     crm_core = CoreClient("crm", session_url=stack["session"].url, policy_url=stack["policy"].url)
 
-    # Replica 1 takes the initial baseline, then stops (simulating restart).
     w1 = CrmChangeWatcher(crm_core, crm_client, consumer=consumer)
     assert await w1.poll() == 0
 
-    # Edit happens while no watcher is running; brand-new watcher instance starts up and MUST catch it.
     before = _max_event_id()
     n1_v2 = {**n1, "body": "v2 during restart"}
-    n2 = {"id": f"crm-r2-{tag}", "client": "Northwind", "title": "New", "date": "2026-12-01", "body": "new", "groups": ["credit"]}
+    n2 = {
+        "id": f"crm-r2-{tag}",
+        "client": "Northwind",
+        "title": "New",
+        "date": "2026-12-01",
+        "body": "new",
+        "groups": ["credit"],
+    }
     crm_file.write_text(json.dumps({"notes": [n1_v2, n2]}))
 
     w2 = CrmChangeWatcher(crm_core, crm_client, consumer=consumer)
@@ -600,7 +634,6 @@ async def test_crm_change_watcher_persists_across_restarts_and_deduplicates_repl
     by_ref = {e["ref_id"]: e["payload"]["op"] for e in evs}
     assert by_ref == {n1["id"]: "changed", n2["id"]: "added"}
 
-    # Two replicas polling concurrently on a fresh edit must emit exactly once total (never twice).
     before2 = _max_event_id()
     crm_file.write_text(json.dumps({"notes": [{**n1_v2, "body": "v3 concurrent"}, n2]}))
     rep_a = CrmChangeWatcher(crm_core, crm_client, consumer=consumer)
@@ -612,7 +645,6 @@ async def test_crm_change_watcher_persists_across_restarts_and_deduplicates_repl
     assert len(evs2) == 1
 
 
-
 @pytest.mark.asyncio
 async def test_a18_a_bulk_load_is_passed_on_in_one_round_and_old_rows_go(core, stack):
     """One round takes every waiting batch; rows passed on over two weeks ago are removed, others never."""
@@ -620,7 +652,9 @@ async def test_a18_a_bulk_load_is_passed_on_in_one_round_and_old_rows_go(core, s
     from store1_mcp.changes import prune_changes as prune_store1
 
     tag = uuid.uuid4().hex[:6]
-    lid = core.post(f"{stack['policy'].url}/v1/labels:intern", json={"all_of": ["credit"], "any_of": []}).json()["label_id"]
+    lid = core.post(
+        f"{stack['policy'].url}/v1/labels:intern", json={"all_of": ["credit"], "any_of": []}
+    ).json()["label_id"]
     admin, reader = f"{BASE}/{PREFIX}_store1", os.environ["STORE1_URL"]
     client, consumer = CoreClient("store1-mcp"), f"bulk_{tag}"
     await poll_store1_changes(client, reader, consumer=consumer)
@@ -636,14 +670,23 @@ async def test_a18_a_bulk_load_is_passed_on_in_one_round_and_old_rows_go(core, s
             count = "select count(*) from record_change_log where record_id like %s"
             mine = (f"bulk-{tag}-%",)
             assert await prune_store1(reader) == 0 and conn.execute(count, mine).fetchone()[0] == 25
-            conn.execute("update record_change_log set changed_at = now() - interval '15 days' where record_id like %s", mine)
-            conn.execute("insert into record_change_cursor (consumer, last_seq) values (%s, 0)", (f"behind_{tag}",))
-            assert await prune_store1(reader) == 0  # somebody hasn't read them yet
-            conn.execute("delete from record_change_cursor where last_txid < (select max(last_txid) from record_change_cursor)")
+            conn.execute(
+                "update record_change_log set changed_at = now() - interval '15 days' where record_id like %s",
+                mine,
+            )
+            conn.execute(
+                "insert into record_change_cursor (consumer, last_seq) values (%s, 0)", (f"behind_{tag}",)
+            )
+            assert await prune_store1(reader) == 0
+            conn.execute(
+                "delete from record_change_cursor where last_txid < (select max(last_txid) from record_change_cursor)"
+            )
             await prune_store1(reader)
             assert conn.execute(count, mine).fetchone()[0] == 0
         assert await prune_docs(os.environ["DOCS_URL"]) == 0
     finally:
         with psycopg.connect(admin, autocommit=True) as conn:
             conn.execute("delete from record where record_id like %s", (f"bulk-{tag}-%",))
-            conn.execute("delete from record_change_cursor where consumer in (%s, %s)", (consumer, f"behind_{tag}"))
+            conn.execute(
+                "delete from record_change_cursor where consumer in (%s, %s)", (consumer, f"behind_{tag}")
+            )

@@ -66,7 +66,9 @@ def build_multipage_pdf(
         for sec in page.get("sections") or []:
             heading = str(sec.get("heading") or "")
             if heading:
-                cmds.append(f"0.118 0.247 0.620 rg BT /F2 12 Tf 40 {y} Td ({_pdf_escape(heading[:90])}) Tj ET")
+                cmds.append(
+                    f"0.118 0.247 0.620 rg BT /F2 12 Tf 40 {y} Td ({_pdf_escape(heading[:90])}) Tj ET"
+                )
                 y -= 17
             for para in sec.get("paragraphs") or []:
                 for ln in _wrap(str(para), 88):
@@ -76,7 +78,9 @@ def build_multipage_pdf(
             for bullet in sec.get("bullets") or []:
                 for idx, ln in enumerate(_wrap(str(bullet), 84)):
                     prefix = "- " if idx == 0 else "  "
-                    cmds.append(f"0.14 0.15 0.18 rg BT /F1 10 Tf 48 {y} Td ({_pdf_escape(prefix + ln)}) Tj ET")
+                    cmds.append(
+                        f"0.14 0.15 0.18 rg BT /F1 10 Tf 48 {y} Td ({_pdf_escape(prefix + ln)}) Tj ET"
+                    )
                     y -= 13
             if sec.get("table"):
                 tbl = sec["table"]
@@ -90,7 +94,6 @@ def build_multipage_pdf(
                 y -= 6
             y -= 8
 
-        # Footer classification strip
         cmds.append("0.93 0.95 0.98 rg 36 28 540 32 re f")
         cmds.append(f"0.118 0.247 0.620 rg BT /F2 8 Tf 44 46 Td ({_pdf_escape(classification[:104])}) Tj ET")
         cmds.append(
@@ -113,7 +116,9 @@ def build_multipage_pdf(
             f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
             f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {content_id} 0 R >>".encode("ascii")
         )
-        objs.append(b"<< /Length " + str(len(stream)).encode("ascii") + b" >>\nstream\n" + stream + b"\nendstream")
+        objs.append(
+            b"<< /Length " + str(len(stream)).encode("ascii") + b" >>\nstream\n" + stream + b"\nendstream"
+        )
 
     info_id = len(objs) + 1
     objs.append(
@@ -139,7 +144,9 @@ def build_multipage_pdf(
     for off in offsets[1:]:
         out.write(f"{off:010d} 00000 n \n".encode("ascii"))
     out.write(
-        f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R /Info {info_id} 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+        f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R /Info {info_id} 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode(
+            "ascii"
+        )
     )
     return out.getvalue()
 
@@ -163,12 +170,24 @@ POC_PDF_SPECS: list[dict[str, Any]] = [
                             "Our desk holds $182M total credit exposure across the Term Loan B ($132M drawn) and 2029 Senior Secured Notes ($50M), partially hedged with $10M 5-year CDS protection at 410bp. Recommendation: HOLD current $250M house limit and review post-Q4 freight volume recovery.",
                         ],
                         "table": {
-                            "columns": ["Facility / Instrument", "Committed ($M)", "Drawn / Mark ($M)", "Maturity", "Spread / Coupon"],
+                            "columns": [
+                                "Facility / Instrument",
+                                "Committed ($M)",
+                                "Drawn / Mark ($M)",
+                                "Maturity",
+                                "Spread / Coupon",
+                            ],
                             "rows": [
                                 ["Term Loan B (1st Lien)", "132.0", "132.0 (97.5)", "2029", "SOFR + 425bp"],
                                 ["Revolving Credit Facility", "68.0", "50.0 (Par)", "2028", "SOFR + 375bp"],
                                 ["2029 Senior Notes (HY-1)", "25.0", "24.1 (96.5)", "2029", "7.875% Fixed"],
-                                ["5Y CDS Protection (Short)", "-10.0", "-10.0 (410bp)", "2031", "410bp Running"],
+                                [
+                                    "5Y CDS Protection (Short)",
+                                    "-10.0",
+                                    "-10.0 (410bp)",
+                                    "2031",
+                                    "410bp Running",
+                                ],
                             ],
                         },
                     },
@@ -234,7 +253,13 @@ POC_PDF_SPECS: list[dict[str, Any]] = [
                     {
                         "heading": "2. Committed Financing Package",
                         "table": {
-                            "columns": ["Tranche", "Size ($M)", "Leverage", "Underwriting Fee", "Target Syndication"],
+                            "columns": [
+                                "Tranche",
+                                "Size ($M)",
+                                "Leverage",
+                                "Underwriting Fee",
+                                "Target Syndication",
+                            ],
                             "rows": [
                                 ["Senior Secured Bridge", "400.0", "3.1x", "175bp", "Q1 2027 HY Takeout"],
                                 ["Term Loan A (Club)", "250.0", "5.0x", "125bp", "Relationship Banks"],
@@ -279,7 +304,13 @@ POC_PDF_SPECS: list[dict[str, Any]] = [
                     {
                         "heading": "2. Key Portfolio Sleeves",
                         "table": {
-                            "columns": ["Sleeve", "Market Value ($M)", "Weight (%)", "YTD Return (%)", "Mandate Limit"],
+                            "columns": [
+                                "Sleeve",
+                                "Market Value ($M)",
+                                "Weight (%)",
+                                "YTD Return (%)",
+                                "Mandate Limit",
+                            ],
                             "rows": [
                                 ["Tax-Exempt Municipal Ladder", "16.1", "33.2%", "+4.1%", "Max 40%"],
                                 ["Corporate & High Yield Credit", "6.2", "12.8%", "+6.8%", "Max 15%"],
