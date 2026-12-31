@@ -95,7 +95,8 @@ def stack():
         CONCLAVE_BROKER_JWKS_URL=f"{served['broker'].url}/.well-known/jwks.json",
     )
 
-    from conclave_seed.seeding import Targets, run
+    from conclave_seed.command import run
+    from conclave_seed.settings import Targets
 
     run(
         Targets(

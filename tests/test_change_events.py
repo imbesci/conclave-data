@@ -10,9 +10,12 @@ import httpx
 import psycopg
 import pytest
 from conclave_mcp_kit import CoreClient
-from conclave_seed.seeding import Targets, _headers, seed_docs, seed_store1
-from crm_mcp.changes import CrmChangeWatcher
-from crm_mcp.server import CrmClient
+from conclave_seed.connections import _headers
+from conclave_seed.docs import seed_docs
+from conclave_seed.settings import Targets
+from conclave_seed.store1 import seed_store1
+from crm_mcp.changes.watcher import CrmChangeWatcher
+from crm_mcp.client import CrmClient
 from docs_mcp.changes import poll_changes as poll_docs_changes
 from store1_mcp.changes import poll_changes as poll_store1_changes
 

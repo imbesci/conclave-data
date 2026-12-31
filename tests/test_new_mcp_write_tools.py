@@ -188,7 +188,7 @@ async def test_actions_email_attachments_teams_crm_note_and_docs_publish(stack, 
     finally:
         c.delete(f"{s_url}/v1/tool-approvals/actions.teams_send", params={"actor": "w_admin"})
 
-    from actions_mcp.relay import relay_once
+    from actions_mcp.relay.running import relay_once
 
     assert relay_once() == 2
 
@@ -432,7 +432,8 @@ async def test_actions_email_attachments_teams_crm_note_and_docs_publish(stack, 
     )
     assert res_t_bad_bind.is_error is True
 
-    from actions_mcp.relay import NotAccepted, _send_teams_production
+    from actions_mcp.relay.errors import NotAccepted
+    from actions_mcp.relay.senders import _send_teams_production
 
     with pytest.raises(NotAccepted):
         _send_teams_production({"outbox_id": "out_test", "payload": {"target": "w_alice", "message": "Hi"}})
@@ -571,7 +572,7 @@ async def test_actions_email_attachments_teams_crm_note_and_docs_publish(stack, 
 
     import io
 
-    from actions_mcp.server import scan_attachment_bytes_dlp
+    from actions_mcp.attachments import scan_attachment_bytes_dlp
 
     buf_split = io.BytesIO()
     with zipfile.ZipFile(buf_split, "w", compression=zipfile.ZIP_DEFLATED) as zf:

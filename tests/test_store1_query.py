@@ -357,8 +357,9 @@ async def test_execute_query_does_not_drop_labels_on_concurrent_commit(core, sta
 
     import psycopg
     from conclave_mcp_kit.stores import labeled_tx
-    from store1_mcp.query_engine import execute_query, parse_spec
-    from store1_mcp.server import store_url
+    from store1_mcp.query.parsing import parse_spec
+    from store1_mcp.query.running import execute_query
+    from store1_mcp.settings import store_url
 
     from tests.conftest import BASE, PREFIX
 
@@ -547,7 +548,8 @@ async def test_query_collisions_null_ratio_change_and_timeout(core, stack, new_t
 
     import psycopg
     from conclave_mcp_kit.stores import labeled_tx
-    from store1_mcp.query_engine import QuerySpec, execute_query
+    from store1_mcp.query.running import execute_query
+    from store1_mcp.query.specs import QuerySpec
 
     from tests.conftest import BASE, PREFIX
 
@@ -589,12 +591,12 @@ async def test_query_collisions_null_ratio_change_and_timeout(core, stack, new_t
             admin.execute("delete from record_history where record_id = %s", (exited_id,))
 
     import psycopg
-    import store1_mcp.server as store1_server
+    from store1_mcp.tools import querying
 
     async def _timeout(*_a, **_kw):
         raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
 
-    monkeypatch.setattr(store1_server, "execute_query", _timeout)
+    monkeypatch.setattr(querying, "execute_query", _timeout)
     timed = await _call(
         core,
         stack,
@@ -691,7 +693,7 @@ async def test_series_by_excludes_filtered_out_records_from_periods_and_labels(s
     while any snapshot that supersedes an earlier matching snapshot must bring its label into contributing_labels."""
     import psycopg
     from psycopg.rows import dict_row
-    from store1_mcp import query_engine
+    from store1_mcp.query import parsing, running
 
     from tests.conftest import BASE, PREFIX
 
@@ -720,7 +722,7 @@ async def test_series_by_excludes_filtered_out_records_from_periods_and_labels(s
                            ARRAY['credit'], '{}', %s)""",
                 (other_label,),
             )
-            spec = query_engine.parse_spec(
+            spec = parsing.parse_spec(
                 {
                     "kind": "exposure",
                     "filters": [{"field": "sector", "op": "eq", "value": "Transport"}],
@@ -728,8 +730,8 @@ async def test_series_by_excludes_filtered_out_records_from_periods_and_labels(s
                     "series_by": "quarter",
                 }
             )
-            res_with = await query_engine.execute_query(conn, spec, all_labels)
-            res_without = await query_engine.execute_query(
+            res_with = await running.execute_query(conn, spec, all_labels)
+            res_without = await running.execute_query(
                 conn, spec, [lbl for lbl in all_labels if lbl != other_label]
             )
             assert [r["period"] for r in res_with["rows"]] == [r["period"] for r in res_without["rows"]]
@@ -746,7 +748,7 @@ async def test_series_by_excludes_filtered_out_records_from_periods_and_labels(s
                            ARRAY['credit'], '{}', %s)""",
                 (t_label, other_label),
             )
-            asof_spec = query_engine.parse_spec(
+            asof_spec = parsing.parse_spec(
                 {
                     "kind": "exposure",
                     "filters": [{"field": "sector", "op": "eq", "value": "Transport"}],
@@ -754,9 +756,9 @@ async def test_series_by_excludes_filtered_out_records_from_periods_and_labels(s
                     "as_of": "2026-06-30",
                 }
             )
-            asof_res = await query_engine.execute_query(conn, asof_spec, all_labels)
+            asof_res = await running.execute_query(conn, asof_spec, all_labels)
             assert other_label in asof_res["contributing_labels"]
-            series_res = await query_engine.execute_query(conn, spec, all_labels)
+            series_res = await running.execute_query(conn, spec, all_labels)
             assert other_label in series_res["contributing_labels"]
         finally:
             await conn.rollback()
@@ -769,7 +771,7 @@ async def test_compare_to_additive_pct_change_matches_change_when_current_missin
     measures (avg, min, max, median) keep change and pct_change as None."""
     import psycopg
     from psycopg.rows import dict_row
-    from store1_mcp import query_engine
+    from store1_mcp.query import parsing, running
 
     from tests.conftest import BASE, PREFIX
 
@@ -788,7 +790,7 @@ async def test_compare_to_additive_pct_change_matches_change_when_current_missin
                            ARRAY['credit'], '{}', %s)""",
                 (lbl, lbl),
             )
-            spec = query_engine.parse_spec(
+            spec = parsing.parse_spec(
                 {
                     "kind": "exposure",
                     "filters": [{"field": "sector", "op": "eq", "value": "RecheckExited"}],
@@ -804,7 +806,7 @@ async def test_compare_to_additive_pct_change_matches_change_when_current_missin
                     "compare_to": "2025-12-31",
                 }
             )
-            res = await query_engine.execute_query(conn, spec, [lbl])
+            res = await running.execute_query(conn, spec, [lbl])
             assert len(res["rows"]) == 1
             row = res["rows"][0]
             assert row["total_exp_change"] == -100_000_000.0
@@ -829,7 +831,7 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
 
     import psycopg
     from psycopg.rows import dict_row
-    from store1_mcp import query_engine
+    from store1_mcp.query import fields, parsing, running, specs, where_sql
 
     from tests.conftest import BASE, PREFIX
 
@@ -837,15 +839,15 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
         if field in ("record_id", "title", "as_of"):
             return rec[field]
         v = rec["body"].get(field)
-        fs = query_engine.CATALOG[field]
+        fs = fields.CATALOG[field]
         if fs.kind == "number":
             return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
         if fs.kind == "text":
             return None if v is None else str(v)
         return v
 
-    def _match_filter(rec: dict, flt: query_engine.FilterSpec) -> bool:
-        fs = query_engine.CATALOG[flt.field]
+    def _match_filter(rec: dict, flt: specs.FilterSpec) -> bool:
+        fs = fields.CATALOG[flt.field]
         val = _field_val(rec, flt.field)
         op = flt.op
         if op == "is_empty":
@@ -854,26 +856,26 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
         if op == "contains":
             return isinstance(val, str) and str(flt.value).lower() in val.lower()
         if op == "in":
-            vals = [query_engine._parse_typed(fs, x, flt.field) for x in flt.value]
+            vals = [where_sql._parse_typed(fs, x, flt.field) for x in flt.value]
             return val is not None and val in vals
         if op == "not_in":
-            vals = [query_engine._parse_typed(fs, x, flt.field) for x in flt.value]
+            vals = [where_sql._parse_typed(fs, x, flt.field) for x in flt.value]
             return val is None or val not in vals
         if op == "between":
-            lo = query_engine._parse_typed(fs, flt.value[0], flt.field)
-            hi = query_engine._parse_typed(fs, flt.value[1], flt.field)
+            lo = where_sql._parse_typed(fs, flt.value[0], flt.field)
+            hi = where_sql._parse_typed(fs, flt.value[1], flt.field)
             return val is not None and lo <= val <= hi
         if op in ("gt", "gte", "lt", "lte"):
-            target = query_engine._parse_typed(fs, flt.value, flt.field)
+            target = where_sql._parse_typed(fs, flt.value, flt.field)
             if val is None:
                 return False
             return {"gt": val > target, "gte": val >= target, "lt": val < target, "lte": val <= target}[op]
-        target = query_engine._parse_typed(fs, flt.value, flt.field)
+        target = where_sql._parse_typed(fs, flt.value, flt.field)
         if op == "eq":
             return val is not None and val == target
         return val != target
 
-    def _matches(rec: dict, spec: query_engine.QuerySpec) -> bool:
+    def _matches(rec: dict, spec: specs.QuerySpec) -> bool:
         return all(_match_filter(rec, f) for f in spec.filters)
 
     def _period_bounds(d: dt.date, grain: str) -> tuple[dt.date, dt.date]:
@@ -887,7 +889,7 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
         last = calendar.monthrange(d.year, end_month)[1]
         return dt.date(d.year, q_month, 1), dt.date(d.year, end_month, last)
 
-    def _agg_rows(base: list[dict], spec: query_engine.QuerySpec, include_period: bool) -> list[dict]:
+    def _agg_rows(base: list[dict], spec: specs.QuerySpec, include_period: bool) -> list[dict]:
         dims = (["period"] if include_period else []) + list(spec.group_by)
         buckets: dict[tuple, list[dict]] = {}
         for r in base:
@@ -960,7 +962,7 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
                     row[f"{sm}_share"] = (row[sm] / tot) if (row[sm] is not None and tot != 0) else None
         return grouped
 
-    def _pass_having(row: dict, spec: query_engine.QuerySpec) -> bool:
+    def _pass_having(row: dict, spec: specs.QuerySpec) -> bool:
         for h in spec.having:
             val = row.get(h.measure)
             if val is None:
@@ -982,7 +984,7 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
                     return False
         return True
 
-    def _sort_rows(rows: list[dict], spec: query_engine.QuerySpec, include_period: bool) -> list[dict]:
+    def _sort_rows(rows: list[dict], spec: specs.QuerySpec, include_period: bool) -> list[dict]:
         if spec.sort_by:
             keys = [(s.field, s.direction == "desc") for s in spec.sort_by]
         elif include_period:
@@ -1004,7 +1006,7 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
     def _eval_side(
         current: list[dict],
         history: list[dict],
-        spec: query_engine.QuerySpec,
+        spec: specs.QuerySpec,
         permitted: set[int],
         target_as_of: str | None,
     ):
@@ -1042,7 +1044,7 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
         return base, taint
 
     def _ref_eval(
-        current: list[dict], history: list[dict], spec: query_engine.QuerySpec, permitted: list[int]
+        current: list[dict], history: list[dict], spec: specs.QuerySpec, permitted: list[int]
     ) -> tuple[list[dict], list[int]]:
         perm = set(permitted)
         if spec.compare_to:
@@ -1341,8 +1343,8 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
                 raw["sort_by"] = sorts[:4]
                 raw["limit"] = rng.choice([1, 2, 5, 50])
 
-                spec = query_engine.parse_spec(raw)
-                got = await query_engine.execute_query(conn, spec, perm)
+                spec = parsing.parse_spec(raw)
+                got = await running.execute_query(conn, spec, perm)
                 exp_rows, exp_labels = _ref_eval(current_rows, history_rows, spec, perm)
 
                 assert got["contributing_labels"] == exp_labels, (
@@ -1354,7 +1356,7 @@ async def test_query_engine_matches_python_reference_and_noninterference_across_
                 )
                 assert _rows_close(got["rows"], exp_rows), (q_idx, raw, perm, got["rows"], exp_rows)
 
-                stripped = await query_engine.execute_query(conn, spec, got["contributing_labels"])
+                stripped = await running.execute_query(conn, spec, got["contributing_labels"])
                 assert _rows_close(stripped["rows"], got["rows"]), (
                     "Non-interference violated",
                     q_idx,
@@ -1398,7 +1400,8 @@ async def test_a19_a_cut_result_says_that_there_is_more(core, stack, shared_room
     assert len(_body(cut)["items"]) == groups - 1
     assert f"Only the first {groups - 1} rows are shown; there are more" in _text(cut)
 
-    from store1_mcp.query_engine import QueryError, parse_spec
+    from store1_mcp.query.errors import QueryError
+    from store1_mcp.query.parsing import parse_spec
 
     with pytest.raises(QueryError, match="too large"):
         parse_spec({**ask, "filters": [{"field": "exposure", "op": "gt", "value": 10**400}]})
@@ -1425,11 +1428,11 @@ async def positions(stack):
 
 
 async def _positions(conn, permitted, **extra):
-    from store1_mcp import query_engine
+    from store1_mcp.query import parsing, running
 
     measures = extra.pop("measures", [{"name": "total", "op": "sum", "field": "notional"}])
-    spec = query_engine.parse_spec({"kind": "position", "measures": measures, **extra})
-    return await query_engine.execute_query(conn, spec, permitted)
+    spec = parsing.parse_spec({"kind": "position", "measures": measures, **extra})
+    return await running.execute_query(conn, spec, permitted)
 
 
 async def test_an_old_open_figure_never_stands_in_for_a_newer_hidden_one(positions):

@@ -57,7 +57,8 @@ def _fake_epoch(
 
 
 def test_store1_build_combined_sql_single_scan_and_preparsed_numbers():
-    from store1_mcp.query_engine import build_combined_sql, parse_spec
+    from store1_mcp.query.combined_sql import build_combined_sql
+    from store1_mcp.query.parsing import parse_spec
 
     spec = parse_spec(
         {
@@ -150,7 +151,8 @@ def test_store1_build_combined_sql_single_scan_and_preparsed_numbers():
 
 
 async def test_store1_execute_query_pipelines_and_handles_edge_cases():
-    from store1_mcp.query_engine import execute_query, parse_spec
+    from store1_mcp.query.parsing import parse_spec
+    from store1_mcp.query.running import execute_query
 
     spec = parse_spec(
         {
@@ -302,7 +304,7 @@ def test_store1_and_docs_new_migrations_present_and_well_formed():
 
 
 def test_docs_render_export_markdown_is_linear_and_ordered():
-    from docs_mcp.server import _render_export_markdown
+    from docs_mcp.markdown import _render_export_markdown
 
     docs = [{"doc_id": f"doc-{i:04d}", "title": f"Title {i}", "label_id": 10 + (i % 3)} for i in range(400)]
     chunks = [
@@ -321,7 +323,7 @@ def test_docs_render_export_markdown_is_linear_and_ordered():
 
 
 def test_docs_tune_ann_sql_combines_set_configs():
-    from docs_mcp.server import _tune_ann_sql
+    from docs_mcp.vector_search import _tune_ann_sql
 
     sql_08 = _tune_ann_sql((0, 8))
     assert "hnsw.ef_search" in sql_08 and "hnsw.iterative_scan" in sql_08
@@ -333,6 +335,8 @@ def test_docs_tune_ann_sql_combines_set_configs():
 
 async def test_docs_search_checks_guard_before_embed_and_fails_closed(monkeypatch):
     from docs_mcp import server as docs_server
+    from docs_mcp import vector_search
+    from docs_mcp.tools import exporting, publishing, reading, searching
 
     events: list[str] = []
 
@@ -356,7 +360,7 @@ async def test_docs_search_checks_guard_before_embed_and_fails_closed(monkeypatc
 
     db_called = False
     to_pgvec_calls = 0
-    orig_to_pgvec = docs_server.to_pgvector
+    orig_to_pgvec = searching.to_pgvector
 
     def _counting_to_pgvec(v):
         nonlocal to_pgvec_calls
@@ -395,9 +399,12 @@ async def test_docs_search_checks_guard_before_embed_and_fails_closed(monkeypatc
             return None
 
     monkeypatch.setattr(docs_server, "embedder", lambda: _SlowEmbedder())
-    monkeypatch.setattr(docs_server, "labeled_tx", _fake_tx)
-    monkeypatch.setattr(docs_server, "to_pgvector", _counting_to_pgvec)
-    monkeypatch.setattr(docs_server, "_vector_version", (0, 8))
+    monkeypatch.setattr(exporting, "labeled_tx", _fake_tx)
+    monkeypatch.setattr(reading, "labeled_tx", _fake_tx)
+    monkeypatch.setattr(searching, "labeled_tx", _fake_tx)
+    monkeypatch.setattr(publishing, "to_pgvector", _counting_to_pgvec)
+    monkeypatch.setattr(searching, "to_pgvector", _counting_to_pgvec)
+    monkeypatch.setattr(vector_search, "_vector_version", (0, 8))
 
     monkeypatch.setattr(docs_server, "Guard", lambda *_a, **_kw: _SlowGuard(fail=True))
     srv_deny = docs_server.create(core=_FakeCore(), artifacts=object(), jwks={"keys": []})
@@ -494,7 +501,7 @@ def test_bedrock_titan_embedder_parallel_order_and_singleton_client(monkeypatch)
 
 
 async def test_crm_client_reuses_pooled_async_client_and_aclose():
-    from crm_mcp.server import CrmClient
+    from crm_mcp.client import CrmClient
 
     seen_auth: list[str] = []
 
@@ -603,7 +610,7 @@ async def test_crm_parallel_label_interning_dedup_and_conditional_epoch_refresh(
 async def test_crm_change_watcher_never_holds_db_across_http(monkeypatch, caplog):
     import logging
 
-    from crm_mcp import changes as crm_changes
+    from crm_mcp.changes import watcher as changes_watcher
 
     timeline: list[str] = []
     emitted_batches: list[list[dict[str, Any]]] = []
@@ -692,9 +699,9 @@ async def test_crm_change_watcher_never_holds_db_across_http(monkeypatch, caplog
             timeline.append("http_emit_events")
             return len(events)
 
-    monkeypatch.setattr(crm_changes, "connect", _fake_connect)
+    monkeypatch.setattr(changes_watcher, "connect", _fake_connect)
 
-    w = crm_changes.CrmChangeWatcher(
+    w = changes_watcher.CrmChangeWatcher(
         _FakeCore(), _FakeCrm([{"id": "n1", "digest": "new", "acl": ["ana"]}]), db_url="postgresql://fake/db"
     )
     assert await w.poll() == 1
@@ -722,7 +729,7 @@ async def test_crm_change_watcher_never_holds_db_across_http(monkeypatch, caplog
     assert any("lease lost before phase 3 commit" in rec.message for rec in caplog.records)
     phase3_rowcount = 1
 
-    w_short = crm_changes.CrmChangeWatcher(
+    w_short = changes_watcher.CrmChangeWatcher(
         _FakeCore(),
         _FakeCrm([{"id": "n1", "digest": "new", "acl": ["ana"]}]),
         db_url="postgresql://fake/db",
@@ -856,13 +863,13 @@ async def test_actions_gated_parallelizes_recipients_and_reuses_warm_runtime_con
 
 def test_relay_pooling_ses_singleton_and_parallel_reverify(monkeypatch):
     import boto3
-    from actions_mcp import relay
+    from actions_mcp.relay import clients, delivering, reverifying, rows
 
-    relay.close_resources()
-    c1 = relay._http_client()
-    c2 = relay._http_client()
+    clients.close_resources()
+    c1 = clients._http_client()
+    c2 = clients._http_client()
     assert c1 is c2 and not c1.is_closed
-    relay.close_resources()
+    clients.close_resources()
     assert c1.is_closed is True
 
     created = 0
@@ -875,8 +882,8 @@ def test_relay_pooling_ses_singleton_and_parallel_reverify(monkeypatch):
         return object()
 
     monkeypatch.setattr(boto3, "client", _ses_factory)
-    s1 = relay._ses_client()
-    s2 = relay._ses_client()
+    s1 = clients._ses_client()
+    s2 = clients._ses_client()
     assert s1 is s2 and created == 1
 
     pool_inits: list[dict[str, Any]] = []
@@ -895,18 +902,18 @@ def test_relay_pooling_ses_singleton_and_parallel_reverify(monkeypatch):
         def close(self):
             self.closed = True
 
-    monkeypatch.setattr(relay, "ConnectionPool", _FakePool)
+    monkeypatch.setattr(clients, "ConnectionPool", _FakePool)
     monkeypatch.setenv("CONCLAVE_STORE_IAM", "1")
-    p1 = relay._pool_for("postgresql://u@rds.internal:5432/actions")
-    p2 = relay._pool_for("postgresql://u@rds.internal:5432/actions")
+    p1 = clients._pool_for("postgresql://u@rds.internal:5432/actions")
+    p2 = clients._pool_for("postgresql://u@rds.internal:5432/actions")
     assert p1 is p2
     assert len(pool_inits) == 1
     assert pool_inits[0]["min_size"] == 1
     assert pool_inits[0]["max_size"] == 4
     assert pool_inits[0]["timeout"] == 5.0
     assert pool_inits[0]["check"] is _FakePool.check_connection
-    assert pool_inits[0]["connection_class"] is relay._IamSyncConnection
-    relay.close_resources()
+    assert pool_inits[0]["connection_class"] is clients._IamSyncConnection
+    clients.close_resources()
     assert p1.closed is True
 
     import psycopg
@@ -937,10 +944,12 @@ def test_relay_pooling_ses_singleton_and_parallel_reverify(monkeypatch):
         return _GoodFreshConn()
 
     with monkeypatch.context() as mp:
-        mp.setattr(relay, "_db_conn", _failing_pool_conn)
-        mp.setattr(relay, "connect_sync", _fresh_connect)
-        mp.setattr(relay.time, "sleep", lambda _s: None)
-        relay._record("postgresql://fake/actions", "out_1", status="sent")
+        mp.setattr(delivering, "_db_conn", _failing_pool_conn)
+        mp.setattr(rows, "_db_conn", _failing_pool_conn)
+        mp.setattr(clients, "connect_sync", _fresh_connect)
+        mp.setattr(delivering, "connect_sync", _fresh_connect)
+        mp.setattr(delivering.time, "sleep", lambda _s: None)
+        delivering._record("postgresql://fake/actions", "out_1", status="sent")
     assert attempts_used == ["pool", "pool", "fresh"]
 
     monkeypatch.setenv("CONCLAVE_SESSION_URL", "http://session.test")
@@ -981,8 +990,8 @@ def test_relay_pooling_ses_singleton_and_parallel_reverify(monkeypatch):
             with lock:
                 active -= 1
 
-    monkeypatch.setattr(relay.httpx, "get", _fake_get)
-    monkeypatch.setattr(relay.httpx, "post", _fake_post)
+    monkeypatch.setattr(clients.httpx, "get", _fake_get)
+    monkeypatch.setattr(clients.httpx, "post", _fake_post)
 
     row = {
         "outbox_id": "out_1",
@@ -994,15 +1003,15 @@ def test_relay_pooling_ses_singleton_and_parallel_reverify(monkeypatch):
         "payload": {"to": ["ben"], "subject": "Hi", "body": "Clean"},
     }
     t0 = time.monotonic()
-    assert relay._reverify_send_allowed(row, {"export_deny_regex": ""}) is None
+    assert reverifying._reverify_send_allowed(row, {"export_deny_regex": ""}) is None
     elapsed = time.monotonic() - t0
     assert max_active >= 3
     assert elapsed < 0.16, f"expected parallel reverify (<0.16s for 4x50ms calls), took {elapsed:.3f}s"
-    relay.close_resources()
+    clients.close_resources()
 
 
 def test_relay_attend_releases_db_lock_before_http_and_guards_payload_mutation(monkeypatch):
-    from actions_mcp import relay
+    from actions_mcp.relay import delivering, freezing, rows
 
     db_open = False
     events: list[str] = []
@@ -1066,15 +1075,17 @@ def test_relay_attend_releases_db_lock_before_http_and_guards_payload_mutation(m
     def _fake_deliver(_url, claimed):
         assert db_open is False
         events.append(f"deliver:{claimed['status']}")
-        return relay.Step("sent", None)
+        return delivering.Step("sent", None)
 
-    monkeypatch.setattr(relay, "_db_conn", _fake_db_conn)
-    monkeypatch.setattr(relay, "_fetch_runtime_config", _fake_cfg)
-    monkeypatch.setattr(relay, "_reverify_send_allowed", _fake_reverify)
-    monkeypatch.setattr(relay, "_deliver", _fake_deliver)
+    monkeypatch.setattr(delivering, "_db_conn", _fake_db_conn)
+    monkeypatch.setattr(rows, "_db_conn", _fake_db_conn)
+    monkeypatch.setattr(delivering, "_fetch_runtime_config", _fake_cfg)
+    monkeypatch.setattr(freezing, "_fetch_runtime_config", _fake_cfg)
+    monkeypatch.setattr(delivering, "_reverify_send_allowed", _fake_reverify)
+    monkeypatch.setattr(delivering, "_deliver", _fake_deliver)
 
-    step = relay.attend("out_1", "postgresql://fake/actions")
-    assert step == relay.Step("sent", None)
+    step = delivering.attend("out_1", "postgresql://fake/actions")
+    assert step == delivering.Step("sent", None)
     assert events == [
         "db_enter",
         "db_exit",
@@ -1090,15 +1101,17 @@ def test_relay_attend_releases_db_lock_before_http_and_guards_payload_mutation(m
     events.clear()
     row_state["status"] = "queued"
     delivered = []
-    monkeypatch.setattr(relay, "_deliver", lambda _u, c: delivered.append(c) or relay.Step("sent", None))
+    monkeypatch.setattr(
+        delivering, "_deliver", lambda _u, c: delivered.append(c) or delivering.Step("sent", None)
+    )
 
     def _mutating_and_blocking_reverify(row, cfg):
         row_state["payload"] = {"to": ["ben"], "subject": "Hi", "body": "UPDATED"}
         return "blocked: stale verdict"
 
-    monkeypatch.setattr(relay, "_reverify_send_allowed", _mutating_and_blocking_reverify)
-    step2 = relay.attend("out_1", "postgresql://fake/actions")
-    assert step2 == relay.Step("queued", 0)
+    monkeypatch.setattr(delivering, "_reverify_send_allowed", _mutating_and_blocking_reverify)
+    step2 = delivering.attend("out_1", "postgresql://fake/actions")
+    assert step2 == delivering.Step("queued", 0)
     assert delivered == []
     assert row_state["status"] == "queued"
 
@@ -1110,8 +1123,8 @@ def test_relay_attend_releases_db_lock_before_http_and_guards_payload_mutation(m
     def _deferring_reverify(row, cfg):
         row_state["next_attempt_at"] = datetime.now(UTC) + timedelta(seconds=60)
 
-    monkeypatch.setattr(relay, "_reverify_send_allowed", _deferring_reverify)
-    step3 = relay.attend("out_1", "postgresql://fake/actions")
+    monkeypatch.setattr(delivering, "_reverify_send_allowed", _deferring_reverify)
+    step3 = delivering.attend("out_1", "postgresql://fake/actions")
     assert step3.status == "queued" and step3.again_in is not None and step3.again_in > 30
     assert delivered == []
     assert row_state["status"] == "queued"
@@ -1121,7 +1134,8 @@ def test_store1_query_engine_huge_int_returns_inf_not_overflow():
     """LOW 3: integer aggregates exceeding float max (~1.8e308) return inf/-inf matching HEAD instead of OverflowError."""
     import math
 
-    from store1_mcp.query_engine import QuerySpec, execute_query
+    from store1_mcp.query.running import execute_query
+    from store1_mcp.query.specs import QuerySpec
 
     spec = QuerySpec.model_validate(
         {
@@ -1150,7 +1164,7 @@ def test_store1_query_engine_huge_int_returns_inf_not_overflow():
 def test_actions_relay_iam_connection_evicts_cached_token_and_retries(monkeypatch):
     """LOW 9: actions relay _IamSyncConnection evicts stale IAM token on OperationalError and retries once."""
     import psycopg
-    from actions_mcp import relay
+    from actions_mcp.relay import clients
     from conclave_mcp_kit import stores as kit_stores
 
     monkeypatch.setenv("CONCLAVE_STORE_IAM", "1")
@@ -1172,14 +1186,14 @@ def test_actions_relay_iam_connection_evicts_cached_token_and_retries(monkeypatc
         return "ok_sync_conn"
 
     monkeypatch.setattr(psycopg.Connection, "connect", classmethod(_fake_connect))
-    assert relay._IamSyncConnection.connect(url) == "ok_sync_conn"
+    assert clients._IamSyncConnection.connect(url) == "ok_sync_conn"
     assert seen == ["tok_stale", "tok_fresh"]
     kit_stores._evict_iam_token(url)
 
 
 def test_crm_change_watcher_includes_cursor_version_in_idempotency_key():
     """M-E: cursor_version changes across polls so A->B->A edits get distinct keys while crash retries share one."""
-    from crm_mcp.changes import CrmChangeWatcher
+    from crm_mcp.changes.watcher import CrmChangeWatcher
 
     class _FakeCur:
         def __init__(self, row=None):
@@ -1234,20 +1248,20 @@ def test_crm_change_watcher_includes_cursor_version_in_idempotency_key():
                 {"id": "n1", "digest": next(digests), "acl": ["ana"], "groups": [], "excluded_groups": []}
             ]
 
-    import crm_mcp.changes as changes_mod
+    from crm_mcp.changes import watcher as changes_watcher
 
-    orig_connect = changes_mod.connect
+    orig_connect = changes_watcher.connect
 
     async def _fake_connect(*_a, **_kw):
         return _FakeConn()
 
-    changes_mod.connect = _fake_connect
+    changes_watcher.connect = _fake_connect
     try:
         watcher = CrmChangeWatcher(_FakeCore(), _FakeCrm(), db_url="postgresql://fake/db")
         assert asyncio.run(watcher.poll()) == 1
         assert asyncio.run(watcher.poll()) == 1
     finally:
-        changes_mod.connect = orig_connect
+        changes_watcher.connect = orig_connect
 
     assert len(emitted) == 2
     assert emitted[0]["idempotency_key"] == "crm:crm-mcp:1:n1:digB"

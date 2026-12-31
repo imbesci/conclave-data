@@ -8,7 +8,9 @@ import uuid
 import httpx
 import psycopg
 import pytest
-from actions_mcp import relay
+from actions_mcp.relay import clients, delivering, freezing, rows, running, senders
+from actions_mcp.relay import errors as relay_errors
+from actions_mcp.relay import settings as relay_settings
 from psycopg.rows import dict_row
 
 OK_CONFIG = {"actions_frozen": False, "disabled_servers": [], "disabled_tools": [], "connectors": []}
@@ -20,8 +22,9 @@ def outbox(stack, monkeypatch):
     import os
 
     url = os.environ["ACTIONS_URL"]
-    monkeypatch.setattr(relay, "_fetch_runtime_config", lambda: OK_CONFIG)
-    monkeypatch.setattr(relay, "_reverify_send_allowed", lambda row, cfg: None)
+    monkeypatch.setattr(delivering, "_fetch_runtime_config", lambda: OK_CONFIG)
+    monkeypatch.setattr(freezing, "_fetch_runtime_config", lambda: OK_CONFIG)
+    monkeypatch.setattr(delivering, "_reverify_send_allowed", lambda row, cfg: None)
     owner = url.replace("conclave_actions_writer@", "postgres@")
     with psycopg.connect(owner, row_factory=dict_row, autocommit=True) as conn:
         conn.execute("update outbox set next_attempt_at = now() + interval '1 day' where status = 'queued'")
@@ -60,7 +63,7 @@ def _sender(monkeypatch, *outcomes):
         if outcome:
             raise outcome
 
-    monkeypatch.setattr(relay, "_send_local", send)
+    monkeypatch.setattr(delivering, "_send_local", send)
     return handed
 
 
@@ -68,10 +71,10 @@ def test_a_mail_outage_is_waited_out(outbox, monkeypatch):
     oid = outbox()
     handed = _sender(monkeypatch, *[OSError("mail is down")] * 12)
     for _ in range(12):
-        assert relay.relay_once(outbox.url) == 0
+        assert running.relay_once(outbox.url) == 0
         outbox.set(oid, "next_attempt_at = null")
     assert outbox.row(oid)["status"] == "queued"
-    assert relay.relay_once(outbox.url) == 1
+    assert running.relay_once(outbox.url) == 1
     row = outbox.row(oid)
     assert (row["status"], row["attempts"], row["error"], len(handed)) == ("sent", 13, None, 13)
 
@@ -83,26 +86,26 @@ def test_trouble_reaching_core_does_not_use_up_the_attempts_to_send(outbox, monk
     def away(row, cfg):
         raise httpx.ConnectError("core is away")
 
-    monkeypatch.setattr(relay, "_reverify_send_allowed", away)
+    monkeypatch.setattr(delivering, "_reverify_send_allowed", away)
     for _ in range(8):
-        relay.relay_once(outbox.url)
+        running.relay_once(outbox.url)
         outbox.set(oid, "next_attempt_at = null")
     row = outbox.row(oid)
     assert (row["status"], row["attempts"], row["verify_attempts"]) == ("queued", 0, 8)
-    monkeypatch.setattr(relay, "_reverify_send_allowed", lambda row, cfg: None)
-    assert relay.relay_once(outbox.url) == 1
+    monkeypatch.setattr(delivering, "_reverify_send_allowed", lambda row, cfg: None)
+    assert running.relay_once(outbox.url) == 1
     assert outbox.row(oid)["verify_attempts"] == 0
 
 
 def test_an_email_that_may_have_gone_out_is_never_sent_again(outbox, monkeypatch):
     lost, crashed, busy = outbox(), None, None
-    handed = _sender(monkeypatch, relay.MaybeSent("no answer in time"))
-    assert relay.relay_once(outbox.url) == 0
+    handed = _sender(monkeypatch, relay_errors.MaybeSent("no answer in time"))
+    assert running.relay_once(outbox.url) == 0
     assert outbox.row(lost)["status"] == "unconfirmed"
 
     crashed = outbox(status="'sending'", claimed_at="now() - interval '10 minutes'")
     busy = outbox(status="'sending'", claimed_at="now()")
-    relay.relay_once(outbox.url)
+    running.relay_once(outbox.url)
     assert outbox.row(crashed)["status"] == "unconfirmed" and "may or may not" in outbox.row(crashed)["note"]
     assert outbox.row(busy)["status"] == "sending"
     assert handed == [lost]
@@ -112,32 +115,33 @@ def test_the_row_is_claimed_before_the_mail_service_is_called(outbox, monkeypatc
     """Whatever happens to the relay or its database connection after the hand-over, the row is no longer queued."""
     oid = outbox()
     seen = []
-    monkeypatch.setattr(relay, "_send_local", lambda row: seen.append(outbox.row(oid)["status"]))
-    real, failures = relay.connect_sync, iter([True])
+    monkeypatch.setattr(delivering, "_send_local", lambda row: seen.append(outbox.row(oid)["status"]))
+    real, failures = clients.connect_sync, iter([True])
 
     def flaky(url, **kw):
         if seen and next(failures, False):
             raise psycopg.OperationalError("the database went away")
         return real(url, **kw)
 
-    monkeypatch.setattr(relay, "connect_sync", flaky)
-    monkeypatch.setattr(relay.time, "sleep", lambda s: None)
-    assert relay.relay_once(outbox.url) == 1
+    monkeypatch.setattr(clients, "connect_sync", flaky)
+    monkeypatch.setattr(delivering, "connect_sync", flaky)
+    monkeypatch.setattr(delivering.time, "sleep", lambda s: None)
+    assert running.relay_once(outbox.url) == 1
     assert seen == ["sending"] and outbox.row(oid)["status"] == "sent"
 
     second = outbox()
     seen.clear()
     failures = iter([True] * 9)
     with pytest.raises(psycopg.OperationalError):
-        relay.relay_once(outbox.url)
+        running.relay_once(outbox.url)
     failures = iter([])
-    relay.relay_once(outbox.url)
+    running.relay_once(outbox.url)
     assert len(seen) == 1 and outbox.row(second)["status"] == "sending"
 
 
 def test_a_refused_email_fails_at_once_and_core_is_told_until_it_listens(outbox, monkeypatch):
     oid = outbox()
-    _sender(monkeypatch, relay.NotAccepted("MessageRejected: ben@corp.test"))
+    _sender(monkeypatch, relay_errors.NotAccepted("MessageRejected: ben@corp.test"))
     calls, answers = [], iter([404, 200])
 
     def post(url, **kw):
@@ -145,24 +149,24 @@ def test_a_refused_email_fails_at_once_and_core_is_told_until_it_listens(outbox,
         return httpx.Response(next(answers), request=httpx.Request("POST", url))
 
     monkeypatch.setenv("CONCLAVE_SESSION_URL", "http://core.test")
-    monkeypatch.setattr(relay.httpx, "post", post)
-    relay.relay_once(outbox.url)
+    monkeypatch.setattr(clients.httpx, "post", post)
+    running.relay_once(outbox.url)
     assert outbox.row(oid)["status"] == "failed" and len(calls) == 1
     assert outbox.row(oid)["report_next_at"] and outbox.row(oid)["reported_at"] is None
-    assert relay.attend(oid, outbox.url).again_in > 50 and len(calls) == 1
+    assert delivering.attend(oid, outbox.url).again_in > 50 and len(calls) == 1
     outbox.set(oid, "report_next_at = null")
-    assert relay.attend(oid, outbox.url) == ("failed", None) == relay.attend(oid, outbox.url)
-    assert oid not in relay.open_rows(outbox.url)
-    said = {"status": "failed", "outbox_id": oid, "reason": relay.NOTE_REFUSED}
+    assert delivering.attend(oid, outbox.url) == ("failed", None) == delivering.attend(oid, outbox.url)
+    assert oid not in rows.open_rows(outbox.url)
+    said = {"status": "failed", "outbox_id": oid, "reason": relay_settings.NOTE_REFUSED}
     assert calls == [(f"http://core.test/v1/approvals/apr_{oid}/delivery", said)] * 2
 
 
 @pytest.mark.parametrize(
     ("raised", "expected"),
     [
-        ("read", relay.MaybeSent),
-        ("closed", relay.MaybeSent),
-        ("rejected", relay.NotAccepted),
+        ("read", relay_errors.MaybeSent),
+        ("closed", relay_errors.MaybeSent),
+        ("rejected", relay_errors.NotAccepted),
         ("throttled", None),
         ("connect", None),
     ],
@@ -190,5 +194,5 @@ def test_what_a_mail_service_error_means(monkeypatch, raised, expected):
     monkeypatch.setenv("CONCLAVE_EMAIL_DOMAIN", "corp.test")
     monkeypatch.setenv("CONCLAVE_EMAIL_FROM", "conclave@corp.test")
     with pytest.raises(expected or type(errors[raised])):
-        relay._send_ses({"payload": {"to": ["ben"], "subject": "Hi", "body": "There"}})
+        senders._send_ses({"payload": {"to": ["ben"], "subject": "Hi", "body": "There"}})
     assert options == {"total_max_attempts": 1}

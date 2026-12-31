@@ -222,7 +222,7 @@ async def test_revocation_stops_calls_at_once(core, stack, new_task):
 
 
 async def test_email_needs_flow_check_and_approval(core, stack, new_task):
-    from actions_mcp.relay import relay_once
+    from actions_mcp.relay.running import relay_once
 
     core.post(
         f"{stack['session'].url}/v1/spaces",
@@ -335,7 +335,7 @@ def body_status(result) -> str:
 async def test_kill_switch_blocks_already_minted_token_and_direct_actions_enforces_multistage_policy(
     core, stack, room, new_task, monkeypatch
 ):
-    from actions_mcp.relay import relay_once
+    from actions_mcp.relay.running import relay_once
 
     s = stack["session"].url
     t = new_task("nw", "ben")
@@ -394,7 +394,8 @@ async def test_kill_switch_blocks_already_minted_token_and_direct_actions_enforc
 async def test_relay_fails_closed_and_guard_enforces_live_connector_disablement(
     core, stack, room, new_task, monkeypatch
 ):
-    from actions_mcp.relay import _actions_frozen, relay_once
+    from actions_mcp.relay.freezing import _actions_frozen
+    from actions_mcp.relay.running import relay_once
 
     s = stack["session"].url
     monkeypatch.delenv("CONCLAVE_SESSION_URL", raising=False)
@@ -502,7 +503,8 @@ async def test_seed_pdf_ingestion_page_citations_and_canary_isolation(
     and obey exact RLS / any_of / canary isolation."""
     from urllib.parse import quote
 
-    from conclave_seed.seeding import Targets, _headers
+    from conclave_seed.connections import _headers
+    from conclave_seed.settings import Targets
 
     s = stack["session"].url
     t = new_task("nw", "ben")
@@ -593,7 +595,9 @@ async def test_seed_office_docs_end_to_end_and_rls(core, stack, room, new_task, 
     import json
 
     import httpx
-    from conclave_seed.seeding import Targets, _headers, seed_docs
+    from conclave_seed.connections import _headers
+    from conclave_seed.docs import seed_docs
+    from conclave_seed.settings import Targets
 
     from tests.conftest import BASE, PREFIX
     from tests.test_office_ingest import _sample_docx, _sample_pptx, _sample_xlsx

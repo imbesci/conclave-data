@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from actions_mcp.server import scan_outbound_dlp
+from actions_mcp.outbound_checks import scan_outbound_dlp
 
 
 def test_the_firm_pattern_ignores_capital_letters():

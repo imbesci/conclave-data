@@ -26,7 +26,7 @@ def _gate(core, url, approval_id, until):
 async def test_an_email_is_checked_against_what_the_task_read_and_the_relay_sends_only_that(
     core, stack, new_task
 ):
-    from actions_mcp.relay import relay_once
+    from actions_mcp.relay.running import relay_once
 
     s = stack["session"].url
     core.post(
@@ -89,7 +89,7 @@ async def test_relay_blocks_queued_email_when_room_verification_turned_required_
     core, stack, new_task
 ):
     """If verification becomes 'required' after an email was approved & queued, relay_once must block delivery."""
-    from actions_mcp.relay import relay_once
+    from actions_mcp.relay.running import relay_once
 
     s = stack["session"].url
     core.post(

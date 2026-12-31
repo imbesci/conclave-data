@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 
 import httpx
-from crm_mcp import server as crm_server
-from crm_mcp.server import CrmClient
+from crm_mcp import access_lists
+from crm_mcp import client as server_client
+from crm_mcp.client import CrmClient
+from crm_mcp.tools import searching
 
 from tests.test_data_plane import body, call, text
 
@@ -76,8 +78,9 @@ async def test_crm_participants_pushdown_scales_past_2500_solo_notes(
 
 async def test_crm_obo_fallback_flags_truncation_instead_of_silently_dropping(monkeypatch):
     """When an upstream CRM lacks pushdown support and hits MAX_SCAN_PER_PARTICIPANT, search_shared reports truncated=True."""
-    monkeypatch.setattr(crm_server, "MAX_SCAN_PER_PARTICIPANT", 4)
-    monkeypatch.setattr(crm_server, "PAGE_SIZE", 2)
+    monkeypatch.setattr(server_client, "MAX_SCAN_PER_PARTICIPANT", 4)
+    monkeypatch.setattr(searching, "MAX_SCAN_PER_PARTICIPANT", 4)
+    monkeypatch.setattr(server_client, "PAGE_SIZE", 2)
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.params.get("scope") == "shared":
@@ -129,14 +132,14 @@ async def test_crm_drops_unacld_and_malformed_excluded_notes_and_preserves_comma
     assert seen_participants == [["ben", "doe,jane"]]
     assert [n["id"] for n in notes] == ["valid-comma"]
 
-    assert crm_server._clean_group_list("deal-falcon") is None
-    assert crm_server._clean_group_list(["bad group with spaces"]) is None
-    assert crm_server._clean_group_list(["deal-falcon"]) == ["deal-falcon"]
+    assert access_lists._clean_group_list("deal-falcon") is None
+    assert access_lists._clean_group_list(["bad group with spaces"]) is None
+    assert access_lists._clean_group_list(["deal-falcon"]) == ["deal-falcon"]
 
 
 async def test_crm_change_watcher_skips_bad_notes_without_stalling_cursor():
     """Covers P2-N13: malformed excluded_groups or 400 from policy-svc skips only the bad note."""
-    from crm_mcp.changes import CrmChangeWatcher
+    from crm_mcp.changes.watcher import CrmChangeWatcher
 
     class _FakeCore:
         async def intern_label(self, *, all_of=None, any_of=None, none_of=None):

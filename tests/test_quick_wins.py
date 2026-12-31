@@ -141,7 +141,8 @@ async def test_crm_desk_shared_notes_in_division_and_acl_isolation(
 
 
 async def test_actions_dlp_and_relay_epoch_recheck_and_backoff(core, stack, new_task, monkeypatch):
-    from actions_mcp.relay import RETRY_HOURS, relay_once
+    from actions_mcp.relay.running import relay_once
+    from actions_mcp.relay.settings import RETRY_HOURS
 
     s = stack["session"].url
     t = new_task("personal_ana", "ana")
@@ -208,12 +209,12 @@ async def test_actions_dlp_and_relay_epoch_recheck_and_backoff(core, stack, new_
     )
     outbox_id2 = body(queued2)["outbox_id"]
 
-    import actions_mcp.relay as relay_mod
+    from actions_mcp.relay import delivering
 
     def _boom(_item):
         raise OSError("temporary SMTP outage")
 
-    monkeypatch.setattr(relay_mod, "_send_local", _boom)
+    monkeypatch.setattr(delivering, "_send_local", _boom)
     relay_once(os.environ["ACTIONS_URL"])
     with psycopg.connect(os.environ["ACTIONS_URL"]) as conn:
         r1 = conn.execute(

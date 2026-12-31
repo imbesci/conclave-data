@@ -17,8 +17,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
-from actions_mcp import relay
 from actions_mcp.outbox_workflow import AttendEmail
+from actions_mcp.relay import clients, delivering, errors, freezing, running
+from actions_mcp.relay import settings as relay_settings
 from temporalio.client import WorkflowHistory
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer
@@ -38,9 +39,9 @@ async def _relay():
         dev_server_existing_path=shutil.which("temporal"), identity="recorder"
     ) as env:
         queue = f"emails-{uuid.uuid4().hex[:8]}"
-        starter = relay.Starter(env.client, queue)
-        with ThreadPoolExecutor(relay.SENDERS) as threads:
-            async with relay.email_worker(env.client, threads, queue):
+        starter = running.Starter(env.client, queue)
+        with ThreadPoolExecutor(relay_settings.SENDERS) as threads:
+            async with running.email_worker(env.client, threads, queue):
                 yield starter
 
 
@@ -55,14 +56,14 @@ async def _until(check, seconds: float = 20):
 
 @needs_temporal
 async def test_each_email_is_seen_through_and_none_holds_up_another(outbox, monkeypatch):
-    monkeypatch.setattr(relay, "_pause", lambda attempts: 0.3)
+    monkeypatch.setattr(delivering, "_pause", lambda attempts: 0.3)
     told = []
     monkeypatch.setenv("CONCLAVE_SESSION_URL", "http://core.test")
     monkeypatch.setattr(
-        relay.httpx,
+        clients.httpx,
         "post",
         lambda url, **kw: (
-            told.append(kw["json"]) or relay.httpx.Response(200, request=relay.httpx.Request("POST", url))
+            told.append(kw["json"]) or clients.httpx.Response(200, request=clients.httpx.Request("POST", url))
         ),
     )
     stuck, late, refused, fine = outbox(), outbox(), outbox(), outbox()
@@ -71,14 +72,14 @@ async def test_each_email_is_seen_through_and_none_holds_up_another(outbox, monk
     def send(row):
         handed.append(row["outbox_id"])
         if row["outbox_id"] == refused:
-            raise relay.NotAccepted("MessageRejected: ben@corp.test")
+            raise errors.NotAccepted("MessageRejected: ben@corp.test")
         if row["outbox_id"] == stuck or (row["outbox_id"] == late and handed.count(late) < 3):
             raise OSError("ben@corp.test: mail is down")
 
-    monkeypatch.setattr(relay, "_send_local", send)
+    monkeypatch.setattr(delivering, "_send_local", send)
     async with _relay() as starter:
         await starter.round()
-        monkeypatch.setattr(relay, "RECHECK_SECONDS", 0.0)
+        monkeypatch.setattr(running, "RECHECK_SECONDS", 0.0)
         last = outbox()
         await starter.round()
         await _until(lambda: outbox.row(last)["status"] == "sent")
@@ -90,7 +91,7 @@ async def test_each_email_is_seen_through_and_none_holds_up_another(outbox, monk
         )
         assert outbox.row(stuck)["status"] == "queued" and handed.count(stuck) >= 2
         assert (handed.count(late), handed.count(refused), handed.count(fine)) == (3, 1, 1)
-        assert told == [{"status": "failed", "outbox_id": refused, "reason": relay.NOTE_REFUSED}]
+        assert told == [{"status": "failed", "outbox_id": refused, "reason": relay_settings.NOTE_REFUSED}]
 
         for oid in (stuck, late, fine):
             assert (
@@ -114,15 +115,16 @@ async def test_an_error_keeps_its_words_out_of_temporal_and_a_lost_workflow_is_s
 ):
     oid = outbox()
     handed = _sender(monkeypatch)
-    real, failures = relay.attend, iter([True])
+    real, failures = delivering.attend, iter([True])
 
     def flaky(outbox_id, url=None):
         if next(failures, False):
             raise RuntimeError("could not store: To ben@corp.test")
         return real(outbox_id, url)
 
-    monkeypatch.setattr(relay, "attend", flaky)
-    monkeypatch.setattr(relay, "_is_frozen_for_tool", lambda cfg, tool: True)
+    monkeypatch.setattr(running, "attend", flaky)
+    monkeypatch.setattr(delivering, "_is_frozen_for_tool", lambda cfg, tool: True)
+    monkeypatch.setattr(freezing, "_is_frozen_for_tool", lambda cfg, tool: True)
     async with _relay() as starter:
         await starter.round()
         workflow = starter.client.get_workflow_handle(f"conclave-email-{oid}")
@@ -140,8 +142,9 @@ async def test_an_error_keeps_its_words_out_of_temporal_and_a_lost_workflow_is_s
         assert "corp.test" not in (await workflow.fetch_history()).to_json()
 
         await workflow.terminate()
-        monkeypatch.setattr(relay, "_is_frozen_for_tool", lambda cfg, tool: False)
-        monkeypatch.setattr(relay, "RECHECK_SECONDS", 0.0)
+        monkeypatch.setattr(delivering, "_is_frozen_for_tool", lambda cfg, tool: False)
+        monkeypatch.setattr(freezing, "_is_frozen_for_tool", lambda cfg, tool: False)
+        monkeypatch.setattr(running, "RECHECK_SECONDS", 0.0)
         await starter.round()
         await _until(lambda: outbox.row(oid)["status"] == "sent")
         assert handed == [oid]

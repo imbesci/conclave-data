@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 [project.scripts]
-conclave-seed = "conclave_seed.seeding:main"
+conclave-seed = "conclave_seed.command:main"
 
 [build-system]
 requires = ["hatchling"]
