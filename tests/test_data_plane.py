@@ -502,7 +502,7 @@ async def test_seed_pdf_ingestion_page_citations_and_canary_isolation(
     and obey exact RLS / any_of / canary isolation."""
     from urllib.parse import quote
 
-    from conclave_seed import Targets, _headers
+    from conclave_seed.seeding import Targets, _headers
 
     s = stack["session"].url
     t = new_task("nw", "ben")
@@ -588,12 +588,12 @@ async def test_seed_pdf_ingestion_page_citations_and_canary_isolation(
 
 
 async def test_seed_office_docs_end_to_end_and_rls(core, stack, room, new_task, tmp_path, monkeypatch):
-    """End-to-end test ingesting real .docx, .xlsx, and .pptx files via conclave_seed.seed_docs into Postgres
+    """End-to-end test ingesting real .docx, .xlsx, and .pptx files via the seeding command into Postgres
     docs-mcp and verifying search, read, evaluated formulas, reflowable Word page=None, and RLS isolation."""
     import json
 
     import httpx
-    from conclave_seed import Targets, _headers, seed_docs
+    from conclave_seed.seeding import Targets, _headers, seed_docs
 
     from tests.conftest import BASE, PREFIX
     from tests.test_office_ingest import _sample_docx, _sample_pptx, _sample_xlsx
