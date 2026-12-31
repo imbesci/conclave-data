@@ -11,11 +11,12 @@ import psycopg
 import pytest
 from conclave_mcp_kit import CoreClient
 from conclave_seed import Targets, _headers, seed_docs, seed_store1
-from conftest import BASE, PREFIX
 from crm_mcp.changes import CrmChangeWatcher
 from crm_mcp.server import CrmClient
 from docs_mcp.changes import poll_changes as poll_docs_changes
 from store1_mcp.changes import poll_changes as poll_store1_changes
+
+from .conftest import BASE, PREFIX
 
 
 def _core_events(after_id: int = 0) -> list[dict]:
