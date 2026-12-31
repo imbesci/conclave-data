@@ -10,7 +10,7 @@ from crm_mcp import client as server_client
 from crm_mcp.client import CrmClient
 from crm_mcp.tools import searching
 
-from tests.test_data_plane import body, call, text
+from tests.access.data_plane.helpers import body, call, text
 
 
 async def test_crm_participants_pushdown_scales_past_2500_solo_notes(

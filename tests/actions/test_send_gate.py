@@ -9,7 +9,7 @@ from pathlib import Path
 
 import psycopg
 
-from tests.test_data_plane import body_status, call, meta
+from tests.access.data_plane.helpers import body_status, call, meta
 
 GOOD = "Northwind Logistics exposure is $182M against a limit of $250M."
 

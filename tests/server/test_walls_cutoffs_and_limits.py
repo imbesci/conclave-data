@@ -12,7 +12,7 @@ import os
 
 import psycopg
 
-from tests.test_data_plane import body, call, text
+from tests.access.data_plane.helpers import body, call, text
 
 
 def test_docs_chunk_text_splits_single_newline_blocks_with_overlap():

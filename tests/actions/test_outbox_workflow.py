@@ -1,6 +1,6 @@
 """One workflow per outgoing email, on a real Temporal dev server. Needs the `temporal` command, like conclave-agents' tests.
 
-``CONCLAVE_RECORD_HISTORIES=1 uv run pytest tests/test_outbox_workflow.py`` writes ``tests/histories/``. Keep the old
+``CONCLAVE_RECORD_HISTORIES=1 uv run pytest tests/actions/test_outbox_workflow.py`` writes ``tests/actions/histories/``. Keep the old
 recordings when the workflow changes: emails that wait at that moment go on with the new code.
 """
 
@@ -24,7 +24,7 @@ from temporalio.client import WorkflowHistory
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer
 
-from tests.test_relay_delivery import _sender, outbox
+from tests.actions.test_relay_delivery import _sender
 
 HISTORIES = Path(__file__).parent / "histories"
 needs_temporal = pytest.mark.skipif(

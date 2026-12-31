@@ -70,7 +70,7 @@ uv sync --all-packages
 uv run pytest
 ```
 
-The outgoing email test also needs the `temporal` command and is skipped without it. `tests/histories` holds a recorded
+The outgoing email test also needs the `temporal` command and is skipped without it. `tests/actions/histories` holds a recorded
 workflow that newer code must still be able to continue; `tests/test_outbox_workflow.py` says how to add one.
 
 The integration tests boot session, policy and broker from conclave-core and all four MCP servers on local
