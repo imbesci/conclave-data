@@ -12,6 +12,8 @@ what everyone in the space may see.
 | 3. CRM (client call and meeting notes) | `crm` | `search`, `get` | Asked once per participant; a note is kept only if everyone can see it |
 | Actions | `actions` | `email_send` | Flow check against recipients, requester approval, outbox |
 
+Writing code here? Follow [AGENTS.md](AGENTS.md).
+
 ## How a call is checked
 
 1. The harness asks the broker for a token for one tool (`store1.search`). The broker checks that the task
