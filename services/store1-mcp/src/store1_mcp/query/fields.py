@@ -33,9 +33,5 @@ CATALOG: dict[str, FieldSpec] = {
 
 
 NUMERIC_FIELDS = sorted(k for k, v in CATALOG.items() if v.kind == "number")
-
-
 GROUP_FIELDS = sorted(k for k, v in CATALOG.items() if v.groupable)
-
-
 ALL_FIELDS = sorted(CATALOG)

@@ -6,8 +6,6 @@ from decimal import Decimal
 from typing import Any
 
 _CSV_FORMULA_TRIGGERS = ("=", "+", "-", "@")
-
-
 _CSV_PLAIN_NUMBER_RE = re.compile(r"^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$")
 
 

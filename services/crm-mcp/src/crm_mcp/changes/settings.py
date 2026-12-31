@@ -6,14 +6,8 @@ import logging
 import os
 
 log = logging.getLogger("conclave.crm.changes")
-
-
 DEFAULT_POLL_SECONDS = 30.0
-
-
 DEFAULT_LEASE_SECONDS = 60.0
-
-
 _LABEL_INTERN_CONCURRENCY = 16
 
 

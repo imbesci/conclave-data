@@ -3,11 +3,7 @@ from __future__ import annotations
 import os
 
 SERVER = "store1"
-
-
 ALLOWED_FIELDS = {"notional", "pnl", "exposure", "limit"}
-
-
 ALLOWED_GROUPS = {"issuer", "book", "sector", "desk", "rating"}
 
 

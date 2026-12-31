@@ -38,38 +38,16 @@ except ImportError:
 
 
 log = logging.getLogger("actions-relay")
-
-
 _DEFAULT_CONNECT_SYNC = connect_sync
-
-
 _DEFAULT_HTTPX_GET = httpx.get
-
-
 _DEFAULT_HTTPX_POST = httpx.post
-
-
 _POOL_LOCK = threading.Lock()
-
-
 _POOLS: dict[tuple[str, bool, str], Any] = {}
-
-
 _HTTP_CLIENT_LOCK = threading.Lock()
-
-
 _HTTP_CLIENT: httpx.Client | None = None
-
-
 _SES_CLIENT_LOCK = threading.Lock()
-
-
 _SES_CLIENT: tuple[object, Any] | None = None
-
-
 _REVERIFY_POOL_LOCK = threading.Lock()
-
-
 _REVERIFY_POOL: ThreadPoolExecutor | None = None
 
 

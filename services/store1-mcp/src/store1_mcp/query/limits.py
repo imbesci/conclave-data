@@ -30,45 +30,17 @@ Production history note:
 from __future__ import annotations
 
 ALLOWED_KINDS = frozenset({"exposure", "position", "deal", "memo", "note"})
-
-
 FILTER_OPS = ("eq", "neq", "in", "not_in", "between", "gt", "gte", "lt", "lte", "contains", "is_empty")
-
-
 MEASURE_OPS = ("sum", "avg", "weighted_avg", "min", "max", "count", "count_distinct", "median")
-
-
 HAVING_OPS = ("eq", "neq", "gt", "gte", "lt", "lte", "between")
-
-
 SERIES_GRAINS = ("day", "month", "quarter")
-
-
 MAX_FILTERS = 20
-
-
 MAX_GROUPS = 4
-
-
 MAX_MEASURES = 12
-
-
 MAX_RATIOS = 8
-
-
 MAX_SHARES = 6
-
-
 MAX_HAVING = 10
-
-
 MAX_SORTS = 4
-
-
 MAX_IN_VALUES = 50
-
-
 MAX_LIMIT = 200
-
-
 STATEMENT_TIMEOUT_MS = 5_000
