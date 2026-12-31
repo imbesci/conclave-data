@@ -303,7 +303,7 @@ def _upsert_document(
 def seed_docs(t: Targets, client: httpx.Client) -> int:
     from docs_mcp.embed import chunk_text, embedder, to_pgvector
 
-    from .office_ingest import OFFICE_EXTENSIONS, extract_office_pages
+    from conclave_seed.office_ingest import OFFICE_EXTENSIONS, extract_office_pages
 
     ensure_database(f"{t.admin_url}/postgres", t.docs_db)
     apply_migrations(t.db(t.docs_db), "docs_mcp")

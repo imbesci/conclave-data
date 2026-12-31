@@ -836,7 +836,7 @@ def create(core: CoreClient | None = None, crm: CrmClient | None = None, jwks: d
 
 
 def main() -> None:
-    from .changes import start_change_watcher
+    from crm_mcp.changes import start_change_watcher
 
     core = CoreClient(SERVER)
     watcher_core = CoreClient(SERVER)

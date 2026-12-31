@@ -27,7 +27,7 @@ from conclave_mcp_kit import (
 from conclave_mcp_kit.stores import connect, connect_sync
 from mcp.types import CallToolResult, TextContent
 
-from .embed import embedder, to_pgvector
+from docs_mcp.embed import embedder, to_pgvector
 
 SERVER = "docs"
 _vector_version: tuple[int, ...] | None = None
@@ -660,7 +660,7 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
 
 
 def main() -> None:
-    from .changes import start_change_watcher
+    from docs_mcp.changes import start_change_watcher
 
     core = CoreClient(SERVER)
     watcher_core = CoreClient(SERVER)

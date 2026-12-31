@@ -1,3 +1,3 @@
-from .server import main
+from crm_mcp.server import main
 
 main()

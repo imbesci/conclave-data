@@ -16,7 +16,7 @@ import httpx
 from conclave_mcp_kit import CoreClient, start_poll_loop
 from conclave_mcp_kit.stores import connect
 
-from .server import _clean_group_list, _clean_user_acl
+from crm_mcp.server import _clean_group_list, _clean_user_acl
 
 log = logging.getLogger("conclave.crm.changes")
 DEFAULT_POLL_SECONDS = 30.0

@@ -1,3 +1,3 @@
-from .server import main
+from store1_mcp.server import main
 
 main()

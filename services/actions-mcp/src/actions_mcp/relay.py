@@ -48,8 +48,14 @@ from temporalio.common import WorkflowIDConflictPolicy, WorkflowIDReusePolicy
 from temporalio.exceptions import ApplicationError
 from temporalio.worker import Worker
 
-from .outbox_workflow import AttendEmail
-from .server import digest, load_artifact_bytes, outbox_url, scan_attachment_bytes_dlp, scan_outbound_dlp
+from actions_mcp.outbox_workflow import AttendEmail
+from actions_mcp.server import (
+    digest,
+    load_artifact_bytes,
+    outbox_url,
+    scan_attachment_bytes_dlp,
+    scan_outbound_dlp,
+)
 
 try:
     from psycopg_pool import ConnectionPool

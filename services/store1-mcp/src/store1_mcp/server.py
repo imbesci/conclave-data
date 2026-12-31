@@ -30,7 +30,7 @@ from conclave_mcp_kit import (
 from conclave_mcp_kit.stores import connect_sync
 from mcp.types import CallToolResult
 
-from .query_engine import (
+from store1_mcp.query_engine import (
     ALL_FIELDS,
     ALLOWED_KINDS,
     FILTER_OPS,
@@ -411,7 +411,7 @@ def create(core: CoreClient | None = None, artifacts: ArtifactStore | None = Non
 
 
 def main() -> None:
-    from .changes import start_change_watcher
+    from store1_mcp.changes import start_change_watcher
 
     core = CoreClient(SERVER)
     watcher_core = CoreClient(SERVER)

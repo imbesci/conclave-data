@@ -11,12 +11,11 @@ import psycopg
 import pytest
 from conclave_mcp_kit import CoreClient
 from conclave_seed import Targets, _headers, seed_docs, seed_store1
+from conftest import BASE, PREFIX
 from crm_mcp.changes import CrmChangeWatcher
 from crm_mcp.server import CrmClient
 from docs_mcp.changes import poll_changes as poll_docs_changes
 from store1_mcp.changes import poll_changes as poll_store1_changes
-
-from .conftest import BASE, PREFIX
 
 
 def _core_events(after_id: int = 0) -> list[dict]:
@@ -334,7 +333,7 @@ async def test_data_events_wake_only_authorized_monitors(stack, core):
     equities_label = await docs_core.intern_label(all_of=["equities"])
 
     from session_svc.app import db as core_db
-    from session_svc.jobs import run_job
+    from session_svc.automation.jobs import run_job
 
     run_job(core_db, "monitor-events")
     assert await poll_docs_changes(docs_core, os.environ["DOCS_URL"], consumer=f"e2e-{tag}") == 0
