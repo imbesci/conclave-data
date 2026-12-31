@@ -13,6 +13,37 @@ from actions_mcp.results import _STATE_NOTES, _result
 from actions_mcp.settings import SERVER, digest, outbox_url
 
 
+async def _add_to_outbox(call, kind: str, args: dict, label_ids, apr, trace_hdrs, conn):
+    from conclave_telemetry import current_trace_id
+
+    row = await (
+        await conn.execute(
+            """
+                    insert into outbox (outbox_id, approval_id, task_id, space_id, epoch, requested_by, kind, payload, label_ids,
+                                        trace_id, traceparent)
+                    values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    on conflict (approval_id) do update set approval_id = excluded.approval_id
+                    returning outbox_id, status, note, (xmax = 0) as inserted
+                    """,
+            (
+                f"out_{uuid.uuid4().hex[:16]}",
+                apr["approval_id"],
+                call.claims.task_id,
+                call.claims.space,
+                call.claims.epoch,
+                call.claims.requested_by,
+                kind,
+                json.dumps(args),
+                label_ids,
+                current_trace_id(),
+                trace_hdrs.get("traceparent"),
+            ),
+        )
+    ).fetchone()
+    await conn.commit()
+    return row
+
+
 async def gated(
     core: CoreClient | None,
     call,
@@ -128,35 +159,11 @@ async def gated(
                     approval_id=apr["approval_id"],
                     is_error=True,
                 )
-    from conclave_telemetry import current_trace_headers, current_trace_id
+    from conclave_telemetry import current_trace_headers
 
     trace_hdrs = current_trace_headers()
     async with await connect(outbox_url(), application_name=call.claims.task_id) as conn:
-        row = await (
-            await conn.execute(
-                """
-                    insert into outbox (outbox_id, approval_id, task_id, space_id, epoch, requested_by, kind, payload, label_ids,
-                                        trace_id, traceparent)
-                    values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    on conflict (approval_id) do update set approval_id = excluded.approval_id
-                    returning outbox_id, status, note, (xmax = 0) as inserted
-                    """,
-                (
-                    f"out_{uuid.uuid4().hex[:16]}",
-                    apr["approval_id"],
-                    call.claims.task_id,
-                    call.claims.space,
-                    call.claims.epoch,
-                    call.claims.requested_by,
-                    kind,
-                    json.dumps(args),
-                    label_ids,
-                    current_trace_id(),
-                    trace_hdrs.get("traceparent"),
-                ),
-            )
-        ).fetchone()
-        await conn.commit()
+        row = await _add_to_outbox(call, kind, args, label_ids, apr, trace_hdrs, conn)
     state = "queued" if row["inserted"] else f"already {row['status']}"
     reply_payload: dict = {
         "status": state,

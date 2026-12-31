@@ -17,6 +17,112 @@ from docs_mcp.results import _meta_result
 from docs_mcp.settings import SERVER, write_url
 
 
+async def _already_published_answer(call, doc_id, conn, existing, _audience_fields) -> CallToolResult:
+    cnt = await (
+        await conn.execute("select count(*)::int as n from chunk where doc_id = %s", (doc_id,))
+    ).fetchone()
+    ex_all = list(existing.get("acg_all_of") or [])
+    ex_any = list(existing.get("acg_any_of") or [])
+    return _meta_result(
+        call,
+        {
+            "ok": True,
+            "doc_id": existing["doc_id"],
+            "title": existing["title"],
+            "source": existing["source"],
+            "chunks": int((cnt or {}).get("n") or 0),
+            "label_id": existing["label_id"],
+            **_audience_fields(ex_all, ex_any),
+            "idempotent": True,
+        },
+        label_ids=[int(existing["label_id"])],
+    )
+
+
+async def _write_document(
+    emb,
+    call,
+    clean_title,
+    clean_body,
+    clean_source,
+    _resolve_and_verify_label,
+    audience_label,
+    doc_id,
+    _audience_fields,
+    gate,
+) -> CallToolResult:
+    if gate.get("status") == "approval_required":
+        return _meta_result(
+            call,
+            {
+                "status": "approval_required",
+                "approval_id": gate.get("approval_id"),
+                "approver": gate.get("approver"),
+                "audience": audience_label,
+            },
+            status="approval_required",
+            approval_id=gate.get("approval_id"),
+        )
+    if gate.get("status") not in ("ok", "approved"):
+        return _meta_result(
+            call,
+            {"status": "declined", "reason": gate.get("reason") or "not approved"},
+            status="declined",
+            approval_id=gate.get("approval_id"),
+            is_error=True,
+        )
+
+    rechecked = await _resolve_and_verify_label()
+    if isinstance(rechecked, CallToolResult):
+        return rechecked
+    lid, doc_all_of, doc_any_of, audience_label = rechecked
+
+    chunks = _chunk_text(clean_body)
+    vecs = await asyncio.to_thread(emb.embed, chunks)
+    async with await connect(write_url(), application_name=call.claims.task_id) as conn:
+        inserted = await (
+            await conn.execute(
+                """insert into document (doc_id, title, source, uri, acg_all_of, acg_any_of, label_id)
+                       values (%s, %s, %s, %s, %s, %s, %s)
+                       on conflict (doc_id) do nothing
+                       returning doc_id""",
+                (
+                    doc_id,
+                    clean_title,
+                    clean_source,
+                    f"conclave://task/{call.claims.task_id}",
+                    doc_all_of,
+                    doc_any_of,
+                    lid,
+                ),
+            )
+        ).fetchone()
+        if inserted:
+            for idx, (chunk_text, vec) in enumerate(zip(chunks, vecs, strict=True)):
+                await conn.execute(
+                    """insert into chunk (chunk_id, doc_id, ord, text, embedding, label_id)
+                           values (%s, %s, %s, %s, %s::vector, %s)
+                           on conflict (chunk_id) do nothing""",
+                    (f"{doc_id}_c{idx}", doc_id, idx, chunk_text, to_pgvector(vec), lid),
+                )
+        await conn.commit()
+
+    return _meta_result(
+        call,
+        {
+            "ok": True,
+            "doc_id": doc_id,
+            "title": clean_title,
+            "source": clean_source,
+            "chunks": len(chunks),
+            "label_id": lid,
+            **_audience_fields(doc_all_of, doc_any_of),
+        },
+        label_ids=[lid],
+        approval_id=gate.get("approval_id"),
+    )
+
+
 def add_publishing_tools(server, core: CoreClient | None, emb, guard) -> None:
     @server.tool(
         name="publish",
@@ -173,7 +279,7 @@ def add_publishing_tools(server, core: CoreClient | None, emb, guard) -> None:
         resolved = await _resolve_and_verify_label()
         if isinstance(resolved, CallToolResult):
             return resolved
-        lid, doc_all_of, doc_any_of, audience_label = resolved
+        _lid, _doc_all_of, _doc_any_of, audience_label = resolved
 
         doc_id = (
             f"doc_{hashlib.sha256(f'{call.claims.task_id}:{clean_call_id}'.encode()).hexdigest()[:12]}"
@@ -203,27 +309,7 @@ def add_publishing_tools(server, core: CoreClient | None, emb, guard) -> None:
                     )
                 ).fetchone()
                 if existing:
-                    cnt = await (
-                        await conn.execute(
-                            "select count(*)::int as n from chunk where doc_id = %s", (doc_id,)
-                        )
-                    ).fetchone()
-                    ex_all = list(existing.get("acg_all_of") or [])
-                    ex_any = list(existing.get("acg_any_of") or [])
-                    return _meta_result(
-                        call,
-                        {
-                            "ok": True,
-                            "doc_id": existing["doc_id"],
-                            "title": existing["title"],
-                            "source": existing["source"],
-                            "chunks": int((cnt or {}).get("n") or 0),
-                            "label_id": existing["label_id"],
-                            **_audience_fields(ex_all, ex_any),
-                            "idempotent": True,
-                        },
-                        label_ids=[int(existing["label_id"])],
-                    )
+                    return await _already_published_answer(call, doc_id, conn, existing, _audience_fields)
 
         gate_args = {
             "title": clean_title,
@@ -235,73 +321,15 @@ def add_publishing_tools(server, core: CoreClient | None, emb, guard) -> None:
         gate = await core.check_tool_approval(
             call.claims.task_id, f"{SERVER}.publish", gate_args, call_id=clean_call_id
         )
-        if gate.get("status") == "approval_required":
-            return _meta_result(
-                call,
-                {
-                    "status": "approval_required",
-                    "approval_id": gate.get("approval_id"),
-                    "approver": gate.get("approver"),
-                    "audience": audience_label,
-                },
-                status="approval_required",
-                approval_id=gate.get("approval_id"),
-            )
-        if gate.get("status") not in ("ok", "approved"):
-            return _meta_result(
-                call,
-                {"status": "declined", "reason": gate.get("reason") or "not approved"},
-                status="declined",
-                approval_id=gate.get("approval_id"),
-                is_error=True,
-            )
-
-        rechecked = await _resolve_and_verify_label()
-        if isinstance(rechecked, CallToolResult):
-            return rechecked
-        lid, doc_all_of, doc_any_of, audience_label = rechecked
-
-        chunks = _chunk_text(clean_body)
-        vecs = await asyncio.to_thread(emb.embed, chunks)
-        async with await connect(write_url(), application_name=call.claims.task_id) as conn:
-            inserted = await (
-                await conn.execute(
-                    """insert into document (doc_id, title, source, uri, acg_all_of, acg_any_of, label_id)
-                       values (%s, %s, %s, %s, %s, %s, %s)
-                       on conflict (doc_id) do nothing
-                       returning doc_id""",
-                    (
-                        doc_id,
-                        clean_title,
-                        clean_source,
-                        f"conclave://task/{call.claims.task_id}",
-                        doc_all_of,
-                        doc_any_of,
-                        lid,
-                    ),
-                )
-            ).fetchone()
-            if inserted:
-                for idx, (chunk_text, vec) in enumerate(zip(chunks, vecs, strict=True)):
-                    await conn.execute(
-                        """insert into chunk (chunk_id, doc_id, ord, text, embedding, label_id)
-                           values (%s, %s, %s, %s, %s::vector, %s)
-                           on conflict (chunk_id) do nothing""",
-                        (f"{doc_id}_c{idx}", doc_id, idx, chunk_text, to_pgvector(vec), lid),
-                    )
-            await conn.commit()
-
-        return _meta_result(
+        return await _write_document(
+            emb,
             call,
-            {
-                "ok": True,
-                "doc_id": doc_id,
-                "title": clean_title,
-                "source": clean_source,
-                "chunks": len(chunks),
-                "label_id": lid,
-                **_audience_fields(doc_all_of, doc_any_of),
-            },
-            label_ids=[lid],
-            approval_id=gate.get("approval_id"),
+            clean_title,
+            clean_body,
+            clean_source,
+            _resolve_and_verify_label,
+            audience_label,
+            doc_id,
+            _audience_fields,
+            gate,
         )

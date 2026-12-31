@@ -8,48 +8,29 @@ from store1_mcp.query.specs import QuerySpec
 from store1_mcp.query.where_sql import _compile_filter, _parse_date
 
 
-def _base_cte_sql(
-    spec: QuerySpec,
-    params: dict[str, Any],
-    *,
-    as_of_override: str | None = None,
-    cte_prefix: str = "",
-    preparsed_fields: tuple[str, ...] = (),
-    materialize: bool = False,
+def _period_base_sql(
+    spec: QuerySpec, params: dict[str, Any], p, mat, extra_nums, user_where
 ) -> tuple[str, str, list[str]]:
-    """Build the RLS-first + user-filter base and taint CTEs for current table, `as_of`, or `series_by`.
-
-    Returns ``(cte_sql, taint_cte_name, extra_group_selects)`` where `cte_sql` defines `{cte_prefix}base` and
-    `{taint_cte_name}` yields every ``label_id`` of a visible row that influenced the query (through data, periods,
-    grouping, ordering, or superseding an earlier matching snapshot).
-    """
-    p = cte_prefix
-    mat = " materialized" if materialize else ""
-    extra_nums = "".join(f', {CATALOG[f].sql_expr} as "_num_{f}"' for f in preparsed_fields)
-    filter_clauses = [_compile_filter(flt, params, f"{p}f{i}") for i, flt in enumerate(spec.filters)]
-    user_where = (" and " + " and ".join(filter_clauses)) if filter_clauses else ""
-
-    if spec.series_by:
-        grain = spec.series_by
-        period_span = {"day": "1 day", "month": "1 month", "quarter": "3 months"}[grain]
-        period_end = (
-            f"(date_trunc('{grain}', as_of::timestamp) + interval '{period_span}' - interval '1 day')::date"
-        )
-        end_bound = ""
-        if spec.end_date:
-            params[f"{p}end_date"] = _parse_date(spec.end_date, "end_date")
-            end_bound = f"and as_of <= %({p}end_date)s"
-            period_end = f"least({period_end}, %({p}end_date)s::date)"
-        start_bound = period_bound = ""
-        first_period = "min(period)"
-        if spec.start_date:
-            params[f"{p}start_date"] = _parse_date(spec.start_date, "start_date")
-            start_bound = f"and as_of >= %({p}start_date)s"
-            start_period = f"date_trunc('{grain}', %({p}start_date)s::timestamp)::date"
-            period_bound = f"where period >= {start_period}"
-            first_period = f"greatest(min(period), {start_period})"
-        params[f"{p}today"] = dt.date.today()
-        cte = f"""
+    grain = spec.series_by
+    period_span = {"day": "1 day", "month": "1 month", "quarter": "3 months"}[grain]
+    period_end = (
+        f"(date_trunc('{grain}', as_of::timestamp) + interval '{period_span}' - interval '1 day')::date"
+    )
+    end_bound = ""
+    if spec.end_date:
+        params[f"{p}end_date"] = _parse_date(spec.end_date, "end_date")
+        end_bound = f"and as_of <= %({p}end_date)s"
+        period_end = f"least({period_end}, %({p}end_date)s::date)"
+    start_bound = period_bound = ""
+    first_period = "min(period)"
+    if spec.start_date:
+        params[f"{p}start_date"] = _parse_date(spec.start_date, "start_date")
+        start_bound = f"and as_of >= %({p}start_date)s"
+        start_period = f"date_trunc('{grain}', %({p}start_date)s::timestamp)::date"
+        period_bound = f"where period >= {start_period}"
+        first_period = f"greatest(min(period), {start_period})"
+    params[f"{p}today"] = dt.date.today()
+    cte = f"""
         {p}visible as{mat} (
           select record_id, as_of, superseded_on, kind, title, body, label_id
           from record_history
@@ -86,7 +67,7 @@ def _base_cte_sql(
         {p}base as{mat} (
           select record_id, as_of, kind, title, body, label_id, period{extra_nums} from {p}snap where true {user_where}
         )"""
-        taint_cte = f""",
+    taint_cte = f""",
         {p}matched_first as (
           select record_id, min(as_of) as first_match
           from {p}visible
@@ -114,7 +95,32 @@ def _base_cte_sql(
           where pmf.first_match < pl.as_of {start_bound}
             and not exists (select 1 from {p}periods p where p.period = pl.period)
         )"""
-        return cte, taint_cte, ["period"]
+    return cte, taint_cte, ["period"]
+
+
+def _base_cte_sql(
+    spec: QuerySpec,
+    params: dict[str, Any],
+    *,
+    as_of_override: str | None = None,
+    cte_prefix: str = "",
+    preparsed_fields: tuple[str, ...] = (),
+    materialize: bool = False,
+) -> tuple[str, str, list[str]]:
+    """Build the RLS-first + user-filter base and taint CTEs for current table, `as_of`, or `series_by`.
+
+    Returns ``(cte_sql, taint_cte_name, extra_group_selects)`` where `cte_sql` defines `{cte_prefix}base` and
+    `{taint_cte_name}` yields every ``label_id`` of a visible row that influenced the query (through data, periods,
+    grouping, ordering, or superseding an earlier matching snapshot).
+    """
+    p = cte_prefix
+    mat = " materialized" if materialize else ""
+    extra_nums = "".join(f', {CATALOG[f].sql_expr} as "_num_{f}"' for f in preparsed_fields)
+    filter_clauses = [_compile_filter(flt, params, f"{p}f{i}") for i, flt in enumerate(spec.filters)]
+    user_where = (" and " + " and ".join(filter_clauses)) if filter_clauses else ""
+
+    if spec.series_by:
+        return _period_base_sql(spec, params, p, mat, extra_nums, user_where)
 
     target_date = as_of_override or spec.as_of
     if target_date:
