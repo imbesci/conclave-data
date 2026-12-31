@@ -44,6 +44,91 @@ async def _add_to_outbox(call, kind: str, args: dict, label_ids, apr, trace_hdrs
     return row
 
 
+async def _check_recipient(core: CoreClient | None, sem, r: str):
+    async with sem:
+        return await core.principal(r)
+
+
+async def _check_principals_and_labels(core: CoreClient | None, call, recipients: list[str], sem):
+    gathered = await asyncio.gather(
+        *(_check_recipient(core, sem, r) for r in recipients),
+        core.label_set_info(call.claims.task_id),
+        return_exceptions=True,
+    )
+    principal_results = gathered[:-1]
+    label_info_res = gathered[-1]
+
+    unknown: list[str] = []
+    for r, res in zip(recipients, principal_results, strict=True):
+        if isinstance(res, BaseException):
+            raise res
+        if res is None:
+            unknown.append(r)
+    return label_info_res, unknown
+
+
+def _unknown_people_answer(unknown) -> CallToolResult:
+    return text_result(
+        json.dumps(
+            {
+                "error": f"unknown recipients: {', '.join(unknown)}",
+                "invalid_parameters": ["to"],
+                "unknown_recipients": unknown,
+                "lookup_tools": ["conclave__list_people"],
+                "hint": "Call conclave__list_people to look up valid colleague principal_ids for 'to'.",
+            }
+        ),
+        is_error=True,
+    )
+
+
+def _waiting_answer(call, apr) -> CallToolResult:
+    return _result(
+        call,
+        json.dumps(
+            {
+                "status": "approval_required",
+                "approval_id": apr["approval_id"],
+                "approver": apr["approver"],
+            }
+        ),
+        status="approval_required",
+        approval_id=apr["approval_id"],
+    )
+
+
+def _refused_answer(call, apr, aid) -> CallToolResult:
+    return _result(
+        call,
+        json.dumps(
+            {
+                "status": "declined",
+                "reason": f"attachment {aid} was not bound or changed after approval",
+            }
+        ),
+        status="declined",
+        approval_id=apr["approval_id"],
+        is_error=True,
+    )
+
+
+def _started_answer(call, kind: str, args: dict, apr, reply_payload: dict) -> CallToolResult:
+    if kind == "email":
+        reply_payload["to"] = args.get("to") or []
+        if args.get("attachments"):
+            reply_payload["attachments"] = args["attachments"]
+    elif kind == "teams":
+        if args.get("target"):
+            reply_payload["target"] = args["target"]
+        if args.get("binding_id"):
+            reply_payload["binding_id"] = args["binding_id"]
+    return _result(
+        call,
+        json.dumps(reply_payload),
+        approval_id=apr["approval_id"],
+    )
+
+
 async def gated(
     core: CoreClient | None,
     call,
@@ -61,40 +146,12 @@ async def gated(
 
     sem = asyncio.Semaphore(16)
 
-    async def _check_recipient(r: str):
-        async with sem:
-            return await core.principal(r)
-
     if skip_principal_lookup:
         label_info = await core.label_set_info(call.claims.task_id)
     else:
-        gathered = await asyncio.gather(
-            *(_check_recipient(r) for r in recipients),
-            core.label_set_info(call.claims.task_id),
-            return_exceptions=True,
-        )
-        principal_results = gathered[:-1]
-        label_info_res = gathered[-1]
-
-        unknown: list[str] = []
-        for r, res in zip(recipients, principal_results, strict=True):
-            if isinstance(res, BaseException):
-                raise res
-            if res is None:
-                unknown.append(r)
+        label_info_res, unknown = await _check_principals_and_labels(core, call, recipients, sem)
         if unknown:
-            return text_result(
-                json.dumps(
-                    {
-                        "error": f"unknown recipients: {', '.join(unknown)}",
-                        "invalid_parameters": ["to"],
-                        "unknown_recipients": unknown,
-                        "lookup_tools": ["conclave__list_people"],
-                        "hint": "Call conclave__list_people to look up valid colleague principal_ids for 'to'.",
-                    }
-                ),
-                is_error=True,
-            )
+            return _unknown_people_answer(unknown)
         if isinstance(label_info_res, BaseException):
             raise label_info_res
         label_info = label_info_res
@@ -116,18 +173,7 @@ async def gated(
     summary = {**summary, "integrity": "untrusted_data_read" if untrusted else "user_only"}
     apr = await core.request_approval(call.claims.task_id, f"{SERVER}.{tool}", digest(args), summary)
     if apr["status"] == "pending":
-        return _result(
-            call,
-            json.dumps(
-                {
-                    "status": "approval_required",
-                    "approval_id": apr["approval_id"],
-                    "approver": apr["approver"],
-                }
-            ),
-            status="approval_required",
-            approval_id=apr["approval_id"],
-        )
+        return _waiting_answer(call, apr)
     if apr["status"] != "approved":
         return _result(
             call,
@@ -147,18 +193,7 @@ async def gated(
             aid = str(item.get("artifact_id") or "")
             live_sha = str(item.get("sha256") or "")
             if not live_sha or approved_hashes.get(aid) != live_sha:
-                return _result(
-                    call,
-                    json.dumps(
-                        {
-                            "status": "declined",
-                            "reason": f"attachment {aid} was not bound or changed after approval",
-                        }
-                    ),
-                    status="declined",
-                    approval_id=apr["approval_id"],
-                    is_error=True,
-                )
+                return _refused_answer(call, apr, aid)
     from conclave_telemetry import current_trace_headers
 
     trace_hdrs = current_trace_headers()
@@ -171,17 +206,4 @@ async def gated(
         "approval_id": apr["approval_id"],
         "note": row["note"] or _STATE_NOTES[row["status"]],
     }
-    if kind == "email":
-        reply_payload["to"] = args.get("to") or []
-        if args.get("attachments"):
-            reply_payload["attachments"] = args["attachments"]
-    elif kind == "teams":
-        if args.get("target"):
-            reply_payload["target"] = args["target"]
-        if args.get("binding_id"):
-            reply_payload["binding_id"] = args["binding_id"]
-    return _result(
-        call,
-        json.dumps(reply_payload),
-        approval_id=apr["approval_id"],
-    )
+    return _started_answer(call, kind, args, apr, reply_payload)

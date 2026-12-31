@@ -38,17 +38,14 @@ def _wrap(text: str, width: int = 86) -> list[str]:
     return lines or [""]
 
 
-def build_multipage_pdf(
-    *,
+def _build_page_objects(
     title: str,
     subtitle: str,
     classification: str,
     pages: list[dict[str, Any]],
-) -> bytes:
-    """Build a multi-page PDF 1.4 with explicit page breaks so each page has distinct verifiable content."""
-    total_pages = len(pages)
-    page_streams: list[bytes] = []
-
+    total_pages,
+    page_streams: list[bytes],
+) -> list[bytes]:
     for p_idx, page in enumerate(pages, start=1):
         cmds: list[str] = []
         if p_idx == 1:
@@ -117,6 +114,21 @@ def build_multipage_pdf(
         objs.append(
             b"<< /Length " + str(len(stream)).encode("ascii") + b" >>\nstream\n" + stream + b"\nendstream"
         )
+    return objs
+
+
+def build_multipage_pdf(
+    *,
+    title: str,
+    subtitle: str,
+    classification: str,
+    pages: list[dict[str, Any]],
+) -> bytes:
+    """Build a multi-page PDF 1.4 with explicit page breaks so each page has distinct verifiable content."""
+    total_pages = len(pages)
+    page_streams: list[bytes] = []
+
+    objs = _build_page_objects(title, subtitle, classification, pages, total_pages, page_streams)
 
     info_id = len(objs) + 1
     objs.append(

@@ -29,45 +29,7 @@ def _reject_nul(value: Any, depth: int = 0) -> None:
             _reject_nul(item, depth + 1)
 
 
-def parse_spec(raw: dict[str, Any]) -> QuerySpec:
-    _reject_nul(raw)
-    try:
-        spec = QuerySpec.model_validate(raw)
-    except ValidationError as exc:
-        first = exc.errors()[0]
-        loc = ".".join(str(p) for p in first["loc"])
-        raise QueryError(f"{loc}: {first['msg']}" if loc else first["msg"]) from None
-
-    if spec.kind not in ALLOWED_KINDS:
-        raise QueryError(f"unsupported kind {spec.kind!r}; choose from {sorted(ALLOWED_KINDS)}")
-    if spec.series_by and spec.compare_to:
-        raise QueryError("series_by and compare_to cannot be combined in one query")
-    if spec.series_by and spec.as_of:
-        raise QueryError("use start_date/end_date with series_by instead of as_of")
-    if spec.as_of:
-        _parse_date(spec.as_of, "as_of")
-    if spec.compare_to:
-        _parse_date(spec.compare_to, "compare_to")
-    if spec.start_date:
-        _parse_date(spec.start_date, "start_date")
-    if spec.end_date:
-        _parse_date(spec.end_date, "end_date")
-    if (
-        spec.start_date
-        and spec.end_date
-        and _parse_date(spec.start_date, "start_date") > _parse_date(spec.end_date, "end_date")
-    ):
-        raise QueryError("start_date must be on or before end_date")
-
-    seen_groups: set[str] = set()
-    for g in spec.group_by:
-        fs = CATALOG.get(g)
-        if not fs or not fs.groupable:
-            raise QueryError(f"unsupported group_by field {g!r}; choose from {GROUP_FIELDS}")
-        if g in seen_groups:
-            raise QueryError(f"duplicate group_by field {g!r}")
-        seen_groups.add(g)
-
+def _check_measures_and_filters(spec, seen_groups: set[str]) -> None:
     reserved = set(seen_groups) | {"period", "row_count", "label_ids"}
     measure_names: set[str] = set()
     for m in spec.measures:
@@ -149,6 +111,48 @@ def parse_spec(raw: dict[str, Any]) -> QuerySpec:
     for s in spec.sort_by:
         if s.field not in valid_sort:
             raise QueryError(f"sort_by: unknown field {s.field!r}; available: {sorted(valid_sort)}")
+
+
+def parse_spec(raw: dict[str, Any]) -> QuerySpec:
+    _reject_nul(raw)
+    try:
+        spec = QuerySpec.model_validate(raw)
+    except ValidationError as exc:
+        first = exc.errors()[0]
+        loc = ".".join(str(p) for p in first["loc"])
+        raise QueryError(f"{loc}: {first['msg']}" if loc else first["msg"]) from None
+
+    if spec.kind not in ALLOWED_KINDS:
+        raise QueryError(f"unsupported kind {spec.kind!r}; choose from {sorted(ALLOWED_KINDS)}")
+    if spec.series_by and spec.compare_to:
+        raise QueryError("series_by and compare_to cannot be combined in one query")
+    if spec.series_by and spec.as_of:
+        raise QueryError("use start_date/end_date with series_by instead of as_of")
+    if spec.as_of:
+        _parse_date(spec.as_of, "as_of")
+    if spec.compare_to:
+        _parse_date(spec.compare_to, "compare_to")
+    if spec.start_date:
+        _parse_date(spec.start_date, "start_date")
+    if spec.end_date:
+        _parse_date(spec.end_date, "end_date")
+    if (
+        spec.start_date
+        and spec.end_date
+        and _parse_date(spec.start_date, "start_date") > _parse_date(spec.end_date, "end_date")
+    ):
+        raise QueryError("start_date must be on or before end_date")
+
+    seen_groups: set[str] = set()
+    for g in spec.group_by:
+        fs = CATALOG.get(g)
+        if not fs or not fs.groupable:
+            raise QueryError(f"unsupported group_by field {g!r}; choose from {GROUP_FIELDS}")
+        if g in seen_groups:
+            raise QueryError(f"duplicate group_by field {g!r}")
+        seen_groups.add(g)
+
+    _check_measures_and_filters(spec, seen_groups)
 
     for idx, flt in enumerate(spec.filters):
         _compile_filter(flt, {}, f"f{idx}")

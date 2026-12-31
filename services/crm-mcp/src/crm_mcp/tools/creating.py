@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
+from functools import partial
+from typing import NamedTuple
 
 from conclave_contracts import SpaceKind
 from conclave_mcp_kit import CoreClient, refused, text_result
@@ -14,6 +17,181 @@ from crm_mcp.settings import SERVER
 from crm_mcp.write_checks import _scan_write_dlp
 
 log = logging.getLogger("conclave.crm")
+
+
+class _NewNote(NamedTuple):
+    client: str
+    title: str
+    body: str
+    date: str | None
+    groups: list[str]
+    acl: list[str]
+    call_id: str | None
+
+
+async def _create_checked_note(
+    core: CoreClient | None, crm: CrmClient | None, call, note: _NewNote, verify_flow: Callable
+) -> CallToolResult:
+    checked = await verify_flow()
+    if isinstance(checked, CallToolResult):
+        return checked
+    lid, note_acl = checked
+
+    gate_args = {
+        "client": note.client,
+        "title": note.title,
+        "body": note.body,
+        **({"groups": note.groups} if note.groups else {}),
+        **({"acl": note.acl} if note.acl else {}),
+        **({"date": note.date.strip()} if note.date and note.date.strip() else {}),
+    }
+    gate = await core.check_tool_approval(
+        call.claims.task_id, f"{SERVER}.create_note", gate_args, call_id=note.call_id
+    )
+    if gate.get("status") == "approval_required":
+        return _meta_result(
+            call,
+            {
+                "status": "approval_required",
+                "approval_id": gate.get("approval_id"),
+                "approver": gate.get("approver"),
+            },
+            status="approval_required",
+            approval_id=gate.get("approval_id"),
+        )
+    if gate.get("status") not in ("ok", "approved"):
+        return _meta_result(
+            call,
+            {"status": "declined", "reason": gate.get("reason") or "not approved"},
+            status="declined",
+            approval_id=gate.get("approval_id"),
+            is_error=True,
+        )
+
+    rechecked = await verify_flow()
+    if isinstance(rechecked, CallToolResult):
+        return rechecked
+    lid, note_acl = rechecked
+
+    idem_key = f"{call.claims.task_id}:{note.call_id}" if note.call_id else None
+    created = await crm.create_note(
+        {
+            "client": note.client,
+            "title": note.title,
+            "body": note.body,
+            "acl": note_acl,
+            "groups": note.groups,
+            "author": call.claims.requested_by,
+            **({"date": note.date.strip()} if note.date and note.date.strip() else {}),
+            **({"idempotency_key": idem_key} if idem_key else {}),
+        }
+    )
+    try:
+        await core.emit_events(
+            [{"server": SERVER, "kind": "created", "source_id": created["id"], "label_ids": [lid]}]
+        )
+    except Exception:
+        log.warning("a new note was saved but not announced", exc_info=True)
+    return _meta_result(
+        call,
+        {
+            "ok": True,
+            "note_id": created["id"],
+            "client": created["client"],
+            "title": created["title"],
+            "date": created.get("date"),
+            "groups": note.groups,
+            "acl": note_acl,
+        },
+        label_ids=[lid],
+        approval_id=gate.get("approval_id"),
+    )
+
+
+async def _label_for_groups(
+    core: CoreClient, call, clean_groups: list[str], task_labels: list[int]
+) -> int | CallToolResult:
+    lid = await core.intern_label(all_of=clean_groups)
+    permitted = set((await core.epoch(call.claims.space, call.claims.epoch, max_age=0)).permitted_label_ids)
+    if lid not in permitted:
+        return _meta_result(
+            call,
+            {
+                "status": "declined",
+                "reason": "target groups are outside this room's permitted scope",
+            },
+            status="declined",
+            is_error=True,
+        )
+    if task_labels:
+        target_reads = await core.permitted_for_declared([clean_groups])
+        if not set(task_labels) <= target_reads:
+            return _meta_result(
+                call,
+                {
+                    "status": "declined",
+                    "reason": "target groups are less restrictive than the data this task has read",
+                },
+                status="declined",
+                is_error=True,
+            )
+    return lid
+
+
+async def _verify_crm_flow(
+    core: CoreClient, call, clean_groups: list[str], clean_acl: list[str]
+) -> tuple[int, list[str]] | CallToolResult:
+    label_info = await core.label_set_info(call.claims.task_id)
+    task_labels = sorted({int(x) for x in (label_info.get("label_ids") or [])})
+
+    if call.epoch.kind == SpaceKind.DIVISION:
+        if not clean_groups:
+            return text_result(
+                json.dumps(
+                    {
+                        "error": "in a division room, specify explicit desk groups for the CRM note",
+                        "missing_parameters": ["groups"],
+                        "lookup_tools": ["conclave__list_groups"],
+                        "hint": "Call conclave__list_groups to get valid desk group_ids for this division room.",
+                    }
+                ),
+                is_error=True,
+            )
+        lid = await _label_for_groups(core, call, clean_groups, task_labels)
+        if isinstance(lid, CallToolResult):
+            return lid
+        return lid, []
+
+    if clean_groups:
+        lid = await _label_for_groups(core, call, clean_groups, task_labels)
+        if isinstance(lid, CallToolResult):
+            return lid
+        note_acl = clean_acl
+        if note_acl and task_labels and not await core.flow_allowed(task_labels, note_acl):
+            return _meta_result(
+                call,
+                {
+                    "status": "declined",
+                    "reason": "This note includes information that not all target ACL recipients may read.",
+                },
+                status="declined",
+                is_error=True,
+            )
+        return lid, note_acl
+
+    note_acl = clean_acl or sorted(set(call.epoch.participants or [call.claims.requested_by]))
+    if task_labels and not await core.flow_allowed(task_labels, note_acl):
+        return _meta_result(
+            call,
+            {
+                "status": "declined",
+                "reason": "This note includes information that not all target ACL recipients may read.",
+            },
+            status="declined",
+            is_error=True,
+        )
+    lid = await core.intern_label(any_of=[f"user:{u}" for u in note_acl])
+    return lid, note_acl
 
 
 def add_creating_tools(server, core: CoreClient | None, crm: CrmClient | None, guard) -> None:
@@ -74,176 +252,10 @@ def add_creating_tools(server, core: CoreClient | None, crm: CrmClient | None, g
                 call, {"status": "declined", "reason": dlp_err}, status="declined", is_error=True
             )
 
-        async def _verify_crm_flow() -> tuple[int, list[str]] | CallToolResult:
-            label_info = await core.label_set_info(call.claims.task_id)
-            task_labels = sorted({int(x) for x in (label_info.get("label_ids") or [])})
-
-            if call.epoch.kind == SpaceKind.DIVISION:
-                if not clean_groups:
-                    return text_result(
-                        json.dumps(
-                            {
-                                "error": "in a division room, specify explicit desk groups for the CRM note",
-                                "missing_parameters": ["groups"],
-                                "lookup_tools": ["conclave__list_groups"],
-                                "hint": "Call conclave__list_groups to get valid desk group_ids for this division room.",
-                            }
-                        ),
-                        is_error=True,
-                    )
-                lid = await core.intern_label(all_of=clean_groups)
-                permitted = set(
-                    (await core.epoch(call.claims.space, call.claims.epoch, max_age=0)).permitted_label_ids
-                )
-                if lid not in permitted:
-                    return _meta_result(
-                        call,
-                        {
-                            "status": "declined",
-                            "reason": "target groups are outside this room's permitted scope",
-                        },
-                        status="declined",
-                        is_error=True,
-                    )
-                if task_labels:
-                    target_reads = await core.permitted_for_declared([clean_groups])
-                    if not set(task_labels) <= target_reads:
-                        return _meta_result(
-                            call,
-                            {
-                                "status": "declined",
-                                "reason": "target groups are less restrictive than the data this task has read",
-                            },
-                            status="declined",
-                            is_error=True,
-                        )
-                return lid, []
-
-            if clean_groups:
-                lid = await core.intern_label(all_of=clean_groups)
-                permitted = set(
-                    (await core.epoch(call.claims.space, call.claims.epoch, max_age=0)).permitted_label_ids
-                )
-                if lid not in permitted:
-                    return _meta_result(
-                        call,
-                        {
-                            "status": "declined",
-                            "reason": "target groups are outside this room's permitted scope",
-                        },
-                        status="declined",
-                        is_error=True,
-                    )
-                if task_labels:
-                    target_reads = await core.permitted_for_declared([clean_groups])
-                    if not set(task_labels) <= target_reads:
-                        return _meta_result(
-                            call,
-                            {
-                                "status": "declined",
-                                "reason": "target groups are less restrictive than the data this task has read",
-                            },
-                            status="declined",
-                            is_error=True,
-                        )
-                note_acl = clean_acl
-                if note_acl and task_labels and not await core.flow_allowed(task_labels, note_acl):
-                    return _meta_result(
-                        call,
-                        {
-                            "status": "declined",
-                            "reason": "This note includes information that not all target ACL recipients may read.",
-                        },
-                        status="declined",
-                        is_error=True,
-                    )
-                return lid, note_acl
-
-            note_acl = clean_acl or sorted(set(call.epoch.participants or [call.claims.requested_by]))
-            if task_labels and not await core.flow_allowed(task_labels, note_acl):
-                return _meta_result(
-                    call,
-                    {
-                        "status": "declined",
-                        "reason": "This note includes information that not all target ACL recipients may read.",
-                    },
-                    status="declined",
-                    is_error=True,
-                )
-            lid = await core.intern_label(any_of=[f"user:{u}" for u in note_acl])
-            return lid, note_acl
-
-        checked = await _verify_crm_flow()
-        if isinstance(checked, CallToolResult):
-            return checked
-        lid, note_acl = checked
-
-        gate_args = {
-            "client": clean_client,
-            "title": clean_title,
-            "body": clean_body,
-            **({"groups": clean_groups} if clean_groups else {}),
-            **({"acl": clean_acl} if clean_acl else {}),
-            **({"date": date.strip()} if date and date.strip() else {}),
-        }
-        gate = await core.check_tool_approval(
-            call.claims.task_id, f"{SERVER}.create_note", gate_args, call_id=clean_call_id
-        )
-        if gate.get("status") == "approval_required":
-            return _meta_result(
-                call,
-                {
-                    "status": "approval_required",
-                    "approval_id": gate.get("approval_id"),
-                    "approver": gate.get("approver"),
-                },
-                status="approval_required",
-                approval_id=gate.get("approval_id"),
-            )
-        if gate.get("status") not in ("ok", "approved"):
-            return _meta_result(
-                call,
-                {"status": "declined", "reason": gate.get("reason") or "not approved"},
-                status="declined",
-                approval_id=gate.get("approval_id"),
-                is_error=True,
-            )
-
-        rechecked = await _verify_crm_flow()
-        if isinstance(rechecked, CallToolResult):
-            return rechecked
-        lid, note_acl = rechecked
-
-        idem_key = f"{call.claims.task_id}:{clean_call_id}" if clean_call_id else None
-        created = await crm.create_note(
-            {
-                "client": clean_client,
-                "title": clean_title,
-                "body": clean_body,
-                "acl": note_acl,
-                "groups": clean_groups,
-                "author": call.claims.requested_by,
-                **({"date": date.strip()} if date and date.strip() else {}),
-                **({"idempotency_key": idem_key} if idem_key else {}),
-            }
-        )
-        try:
-            await core.emit_events(
-                [{"server": SERVER, "kind": "created", "source_id": created["id"], "label_ids": [lid]}]
-            )
-        except Exception:
-            log.warning("a new note was saved but not announced", exc_info=True)
-        return _meta_result(
+        return await _create_checked_note(
+            core,
+            crm,
             call,
-            {
-                "ok": True,
-                "note_id": created["id"],
-                "client": created["client"],
-                "title": created["title"],
-                "date": created.get("date"),
-                "groups": clean_groups,
-                "acl": note_acl,
-            },
-            label_ids=[lid],
-            approval_id=gate.get("approval_id"),
+            _NewNote(clean_client, clean_title, clean_body, date, clean_groups, clean_acl, clean_call_id),
+            partial(_verify_crm_flow, core, call, clean_groups, clean_acl),
         )

@@ -43,6 +43,57 @@ async def shared_desk(
     )
 
 
+async def _intern_missing_principals(
+    core: CoreClient | None,
+    group_label_cache,
+    user_label_cache,
+    missing_groups: list[tuple[tuple[str, ...], tuple[str, ...]]],
+    missing_users: list[tuple[tuple[str, ...], tuple[str, ...]]],
+):
+    interned_any = False
+    if missing_groups or missing_users:
+        sem = asyncio.Semaphore(_LABEL_INTERN_CONCURRENCY)
+
+        async def _intern_group(key: tuple[tuple[str, ...], tuple[str, ...]]) -> bool:
+            g_key, n_key = key
+            async with sem:
+                try:
+                    lid = await core.intern_label(all_of=list(g_key), none_of=list(n_key))
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code in (400, 422):
+                        log.warning(
+                            "crm-mcp: dropping notes after policy-svc rejected group label (%s)",
+                            exc.response.status_code,
+                        )
+                        return False
+                    raise
+                group_label_cache[key] = (lid, time.monotonic())
+                return True
+
+        async def _intern_user(key: tuple[tuple[str, ...], tuple[str, ...]]) -> bool:
+            u_key, n_key = key
+            async with sem:
+                try:
+                    lid = await core.intern_label(any_of=[f"user:{u}" for u in u_key], none_of=list(n_key))
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code in (400, 422):
+                        log.warning(
+                            "crm-mcp: dropping notes after policy-svc rejected user label (%s)",
+                            exc.response.status_code,
+                        )
+                        return False
+                    raise
+                user_label_cache[key] = (lid, time.monotonic())
+                return True
+
+        results = await asyncio.gather(
+            *(_intern_group(k) for k in missing_groups),
+            *(_intern_user(k) for k in missing_users),
+        )
+        interned_any = any(results)
+    return interned_any
+
+
 async def _intern_and_filter(
     core: CoreClient | None,
     group_label_cache,
@@ -99,47 +150,9 @@ async def _intern_and_filter(
     if not parsed:
         return []
 
-    interned_any = False
-    if missing_groups or missing_users:
-        sem = asyncio.Semaphore(_LABEL_INTERN_CONCURRENCY)
-
-        async def _intern_group(key: tuple[tuple[str, ...], tuple[str, ...]]) -> bool:
-            g_key, n_key = key
-            async with sem:
-                try:
-                    lid = await core.intern_label(all_of=list(g_key), none_of=list(n_key))
-                except httpx.HTTPStatusError as exc:
-                    if exc.response.status_code in (400, 422):
-                        log.warning(
-                            "crm-mcp: dropping notes after policy-svc rejected group label (%s)",
-                            exc.response.status_code,
-                        )
-                        return False
-                    raise
-                group_label_cache[key] = (lid, time.monotonic())
-                return True
-
-        async def _intern_user(key: tuple[tuple[str, ...], tuple[str, ...]]) -> bool:
-            u_key, n_key = key
-            async with sem:
-                try:
-                    lid = await core.intern_label(any_of=[f"user:{u}" for u in u_key], none_of=list(n_key))
-                except httpx.HTTPStatusError as exc:
-                    if exc.response.status_code in (400, 422):
-                        log.warning(
-                            "crm-mcp: dropping notes after policy-svc rejected user label (%s)",
-                            exc.response.status_code,
-                        )
-                        return False
-                    raise
-                user_label_cache[key] = (lid, time.monotonic())
-                return True
-
-        results = await asyncio.gather(
-            *(_intern_group(k) for k in missing_groups),
-            *(_intern_user(k) for k in missing_users),
-        )
-        interned_any = any(results)
+    interned_any = await _intern_missing_principals(
+        core, group_label_cache, user_label_cache, missing_groups, missing_users
+    )
 
     labeled: list[tuple[dict, int, float]] = []
     for n, kind, key in parsed:

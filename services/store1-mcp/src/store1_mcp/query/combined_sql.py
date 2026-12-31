@@ -9,6 +9,29 @@ from store1_mcp.query.measure_sql import _having_sql, _numeric_measure_fields
 from store1_mcp.query.specs import QuerySpec
 
 
+def _numeric_columns(spec: QuerySpec, sel_parts: list[str]) -> None:
+    additive_names = {m.name for m in spec.measures if m.op in ("sum", "count", "count_distinct")}
+    metric_names = [m.name for m in spec.measures] + [r.name for r in spec.ratios]
+    for col in metric_names:
+        sel_parts.append(f'c."{col}" as "{col}"')
+        sel_parts.append(f'p."{col}" as "{col}_prior"')
+        if col in additive_names:
+            sel_parts.append(
+                f'(coalesce(c."{col}"::numeric, 0) - coalesce(p."{col}"::numeric, 0)) as "{col}_change"'
+            )
+            sel_parts.append(
+                f'((coalesce(c."{col}"::numeric, 0) - p."{col}"::numeric) / nullif(abs(p."{col}"::numeric), 0)) as "{col}_pct_change"'
+            )
+        else:
+            sel_parts.append(f'(c."{col}"::numeric - p."{col}"::numeric) as "{col}_change"')
+            sel_parts.append(
+                f'((c."{col}"::numeric - p."{col}"::numeric) / nullif(abs(p."{col}"::numeric), 0)) as "{col}_pct_change"'
+            )
+    for s_m in spec.share_of_total:
+        sel_parts.append(f'c."{s_m}_share" as "{s_m}_share"')
+    sel_parts.append("coalesce(c.row_count, 0)::int as row_count")
+
+
 def _combined_select(
     spec: QuerySpec,
     params: dict[str, Any],
@@ -45,26 +68,7 @@ def _combined_select(
         )"""
         from_clause = "from compare_keys k left join cur_enriched c on true left join pri_enriched p on true"
         sel_parts = []
-    additive_names = {m.name for m in spec.measures if m.op in ("sum", "count", "count_distinct")}
-    metric_names = [m.name for m in spec.measures] + [r.name for r in spec.ratios]
-    for col in metric_names:
-        sel_parts.append(f'c."{col}" as "{col}"')
-        sel_parts.append(f'p."{col}" as "{col}_prior"')
-        if col in additive_names:
-            sel_parts.append(
-                f'(coalesce(c."{col}"::numeric, 0) - coalesce(p."{col}"::numeric, 0)) as "{col}_change"'
-            )
-            sel_parts.append(
-                f'((coalesce(c."{col}"::numeric, 0) - p."{col}"::numeric) / nullif(abs(p."{col}"::numeric), 0)) as "{col}_pct_change"'
-            )
-        else:
-            sel_parts.append(f'(c."{col}"::numeric - p."{col}"::numeric) as "{col}_change"')
-            sel_parts.append(
-                f'((c."{col}"::numeric - p."{col}"::numeric) / nullif(abs(p."{col}"::numeric), 0)) as "{col}_pct_change"'
-            )
-    for s_m in spec.share_of_total:
-        sel_parts.append(f'c."{s_m}_share" as "{s_m}_share"')
-    sel_parts.append("coalesce(c.row_count, 0)::int as row_count")
+    _numeric_columns(spec, sel_parts)
 
     having_sql = ""
     if spec.having:

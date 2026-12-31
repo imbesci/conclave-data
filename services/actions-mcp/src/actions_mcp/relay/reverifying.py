@@ -12,6 +12,59 @@ from actions_mcp.relay.freezing import _relay_headers
 from actions_mcp.settings import digest
 
 
+class _CoreAnswers:
+    """What core and the policy service say about a send right now."""
+
+    def __init__(
+        self, row: dict, session_url, policy_url, headers, payload, effective_labels: list[int], recipients
+    ) -> None:
+        self.row, self.payload, self.headers = row, payload, headers
+        self.session_url, self.policy_url = session_url, policy_url
+        self.effective_labels, self.recipients = effective_labels, recipients
+
+    def get_task(self) -> dict:
+        r = _http_get(f"{self.session_url}/v1/tasks/{self.row['task_id']}", headers=self.headers, timeout=5)
+        r.raise_for_status()
+        return r.json()
+
+    def get_epoch(self, epoch_num: int) -> dict:
+        r = _http_get(
+            f"{self.session_url}/v1/spaces/{self.row['space_id']}/epochs/{epoch_num}",
+            headers=self.headers,
+            timeout=5,
+        )
+        r.raise_for_status()
+        return r.json()
+
+    def get_send_check(self) -> str | None:
+        r = _http_get(
+            f"{self.session_url}/v1/approvals/{self.row['approval_id']}/send-check",
+            headers=self.headers,
+            params={"args_digest": digest(self.payload)},
+            timeout=5,
+        )
+        if r.status_code == 404:
+            return "blocked: this was not approved"
+        r.raise_for_status()
+        verdict = r.json()
+        if verdict.get("allowed") is not True:
+            return str(verdict.get("reason") or "blocked: the content has not passed its check")
+        return None
+
+    def post_flow(self, readers: list[str] | None = None) -> bool:
+        r = _http_post(
+            f"{self.policy_url}/v1/flow-check",
+            headers=self.headers,
+            json={
+                "label_ids": self.effective_labels,
+                "readers": readers if readers is not None else self.recipients,
+            },
+            timeout=5,
+        )
+        r.raise_for_status()
+        return bool(r.json().get("allowed", False))
+
+
 def _run_send_checks(
     row: dict, session_url, policy_url, headers, payload, is_teams_binding, att_label_ids: list[int]
 ) -> str | None:
@@ -31,55 +84,17 @@ def _run_send_checks(
     need_send_check = bool(session_url)
     need_flow = bool(policy_url and isinstance(recipients, list) and recipients)
 
-    def _get_task() -> dict:
-        r = _http_get(f"{session_url}/v1/tasks/{row['task_id']}", headers=headers, timeout=5)
-        r.raise_for_status()
-        return r.json()
-
-    def _get_epoch(epoch_num: int) -> dict:
-        r = _http_get(
-            f"{session_url}/v1/spaces/{row['space_id']}/epochs/{epoch_num}",
-            headers=headers,
-            timeout=5,
-        )
-        r.raise_for_status()
-        return r.json()
-
-    def _get_send_check() -> str | None:
-        r = _http_get(
-            f"{session_url}/v1/approvals/{row['approval_id']}/send-check",
-            headers=headers,
-            params={"args_digest": digest(payload)},
-            timeout=5,
-        )
-        if r.status_code == 404:
-            return "blocked: this was not approved"
-        r.raise_for_status()
-        verdict = r.json()
-        if verdict.get("allowed") is not True:
-            return str(verdict.get("reason") or "blocked: the content has not passed its check")
-        return None
-
-    def _post_flow(readers: list[str] | None = None) -> bool:
-        r = _http_post(
-            f"{policy_url}/v1/flow-check",
-            headers=headers,
-            json={"label_ids": effective_labels, "readers": readers if readers is not None else recipients},
-            timeout=5,
-        )
-        r.raise_for_status()
-        return bool(r.json().get("allowed", False))
-
+    core = _CoreAnswers(row, session_url, policy_url, headers, payload, effective_labels, recipients)
     tasks: dict[str, Any] = {}
     pool = _reverify_executor()
     if need_task:
-        tasks["task"] = pool.submit(_get_task)
+        tasks["task"] = pool.submit(core.get_task)
     if need_epoch_now:
-        tasks["epoch"] = pool.submit(_get_epoch, ep_num)
+        tasks["epoch"] = pool.submit(core.get_epoch, ep_num)
     if need_send_check:
-        tasks["send_check"] = pool.submit(_get_send_check)
+        tasks["send_check"] = pool.submit(core.get_send_check)
     if need_flow:
-        tasks["flow"] = pool.submit(_post_flow)
+        tasks["flow"] = pool.submit(core.post_flow)
 
     if tasks:
         wait(tasks.values())
@@ -94,7 +109,7 @@ def _run_send_checks(
             if epoch_info_row.get("end_reason") == "revocation":
                 return "blocked: originating epoch ended by an entitlement revocation"
         elif task.get("epoch") is not None and row.get("space_id"):
-            epoch_info_row = _get_epoch(task["epoch"])
+            epoch_info_row = core.get_epoch(task["epoch"])
             if epoch_info_row.get("end_reason") == "revocation":
                 return "blocked: originating epoch ended by an entitlement revocation"
     elif "epoch" in tasks:
@@ -113,7 +128,7 @@ def _run_send_checks(
             return "blocked: cannot verify room readership for Teams channel binding"
         binding_readers = sorted(set(epoch_info_row.get("participants") or [row.get("requested_by") or ""]))
         binding_readers = [r for r in binding_readers if r]
-        if not binding_readers or not _post_flow(binding_readers):
+        if not binding_readers or not core.post_flow(binding_readers):
             return "blocked: room members are no longer permitted to receive this work"
     return None
 

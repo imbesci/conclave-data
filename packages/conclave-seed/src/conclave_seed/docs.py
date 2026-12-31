@@ -59,6 +59,36 @@ def _upsert_document(
     return None
 
 
+def _seed_one_document(t: Targets, client: httpx.Client, emb, f, events: list[dict], conn) -> None:
+    from docs_mcp.embed import chunk_text, to_pgvector
+
+    meta, body = _front_matter(f.read_text())
+    label = meta["label"]
+    label_id = _intern(client, t, label)
+    chunks = [(None, c) for c in chunk_text(body, max_chars=400)]
+    ev_kind = _upsert_document(
+        conn,
+        doc_id=meta["doc_id"],
+        title=meta["title"],
+        source=meta["source"],
+        uri=f"seed://docs/{f.name}",
+        label=label,
+        label_id=label_id,
+        chunks_with_pages=chunks,
+        emb=emb,
+        to_pgvector=to_pgvector,
+    )
+    if ev_kind:
+        events.append(
+            {
+                "kind": ev_kind,
+                "ref_id": meta["doc_id"],
+                "label_ids": [label_id],
+                "payload": {"store": "docs"},
+            }
+        )
+
+
 def seed_docs(t: Targets, client: httpx.Client) -> int:
     from docs_mcp.embed import chunk_text, embedder, to_pgvector
 
@@ -81,31 +111,7 @@ def seed_docs(t: Targets, client: httpx.Client) -> int:
     with _ingest_conn(t, t.docs_db) as conn, conn.transaction():
         conn.execute("select set_config('conclave.suppress_change_log', '1', true)")
         for f in md_files:
-            meta, body = _front_matter(f.read_text())
-            label = meta["label"]
-            label_id = _intern(client, t, label)
-            chunks = [(None, c) for c in chunk_text(body, max_chars=400)]
-            ev_kind = _upsert_document(
-                conn,
-                doc_id=meta["doc_id"],
-                title=meta["title"],
-                source=meta["source"],
-                uri=f"seed://docs/{f.name}",
-                label=label,
-                label_id=label_id,
-                chunks_with_pages=chunks,
-                emb=emb,
-                to_pgvector=to_pgvector,
-            )
-            if ev_kind:
-                events.append(
-                    {
-                        "kind": ev_kind,
-                        "ref_id": meta["doc_id"],
-                        "label_ids": [label_id],
-                        "payload": {"store": "docs"},
-                    }
-                )
+            _seed_one_document(t, client, emb, f, events, conn)
             count += 1
 
         for f in pdf_files:

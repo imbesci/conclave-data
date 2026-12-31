@@ -65,76 +65,70 @@ def _aggregate_block(
     return f"{grouped_cte},{enriched_cte}"
 
 
-def build_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str, dict[str, Any]]:
-    """Build ``(data_sql, labels_sql, params)`` for ``spec``."""
-    params: dict[str, Any] = {"permitted": list(permitted), "kind": spec.kind, "limit": spec.limit + 1}
+def _build_comparison_sql(spec: QuerySpec, params: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
+    cur_cte, cur_taint, _ = _base_cte_sql(spec, params, as_of_override=spec.as_of, cte_prefix="cur_")
+    pri_cte, pri_taint, _ = _base_cte_sql(spec, params, as_of_override=spec.compare_to, cte_prefix="pri_")
+    cur_agg = _aggregate_block(spec, params, prefix="cur_", include_period=False)
+    pri_agg = _aggregate_block(spec, params, prefix="pri_", include_period=False)
 
-    if spec.compare_to:
-        cur_cte, cur_taint, _ = _base_cte_sql(spec, params, as_of_override=spec.as_of, cte_prefix="cur_")
-        pri_cte, pri_taint, _ = _base_cte_sql(spec, params, as_of_override=spec.compare_to, cte_prefix="pri_")
-        cur_agg = _aggregate_block(spec, params, prefix="cur_", include_period=False)
-        pri_agg = _aggregate_block(spec, params, prefix="pri_", include_period=False)
-
-        dims = list(spec.group_by)
-        if dims:
-            dim_list = ", ".join(f'"{g}"' for g in dims)
-            keys_cte = f"""
+    dims = list(spec.group_by)
+    if dims:
+        dim_list = ", ".join(f'"{g}"' for g in dims)
+        keys_cte = f"""
         compare_keys as (
           select distinct {dim_list} from cur_enriched
           union
           select distinct {dim_list} from pri_enriched
         )"""
-            cur_join = " and ".join(f'k."{g}" is not distinct from c."{g}"' for g in dims)
-            pri_join = " and ".join(f'k."{g}" is not distinct from p."{g}"' for g in dims)
-            from_clause = (
-                f"from compare_keys k "
-                f"left join cur_enriched c on {cur_join} "
-                f"left join pri_enriched p on {pri_join}"
-            )
-            sel_parts: list[str] = [f'k."{g}" as "{g}"' for g in dims]
-        else:
-            keys_cte = """
+        cur_join = " and ".join(f'k."{g}" is not distinct from c."{g}"' for g in dims)
+        pri_join = " and ".join(f'k."{g}" is not distinct from p."{g}"' for g in dims)
+        from_clause = (
+            f"from compare_keys k "
+            f"left join cur_enriched c on {cur_join} "
+            f"left join pri_enriched p on {pri_join}"
+        )
+        sel_parts: list[str] = [f'k."{g}" as "{g}"' for g in dims]
+    else:
+        keys_cte = """
         compare_keys as (
           select 1 as _k where exists (select 1 from cur_enriched) or exists (select 1 from pri_enriched)
         )"""
-            from_clause = (
-                "from compare_keys k left join cur_enriched c on true left join pri_enriched p on true"
+        from_clause = "from compare_keys k left join cur_enriched c on true left join pri_enriched p on true"
+        sel_parts = []
+    additive_names = {m.name for m in spec.measures if m.op in ("sum", "count", "count_distinct")}
+    metric_names = [m.name for m in spec.measures] + [r.name for r in spec.ratios]
+    for col in metric_names:
+        sel_parts.append(f'c."{col}" as "{col}"')
+        sel_parts.append(f'p."{col}" as "{col}_prior"')
+        if col in additive_names:
+            sel_parts.append(
+                f'(coalesce(c."{col}"::numeric, 0) - coalesce(p."{col}"::numeric, 0)) as "{col}_change"'
             )
-            sel_parts = []
-        additive_names = {m.name for m in spec.measures if m.op in ("sum", "count", "count_distinct")}
-        metric_names = [m.name for m in spec.measures] + [r.name for r in spec.ratios]
-        for col in metric_names:
-            sel_parts.append(f'c."{col}" as "{col}"')
-            sel_parts.append(f'p."{col}" as "{col}_prior"')
-            if col in additive_names:
-                sel_parts.append(
-                    f'(coalesce(c."{col}"::numeric, 0) - coalesce(p."{col}"::numeric, 0)) as "{col}_change"'
-                )
-                sel_parts.append(
-                    f'((coalesce(c."{col}"::numeric, 0) - p."{col}"::numeric) / nullif(abs(p."{col}"::numeric), 0)) as "{col}_pct_change"'
-                )
-            else:
-                sel_parts.append(f'(c."{col}"::numeric - p."{col}"::numeric) as "{col}_change"')
-                sel_parts.append(
-                    f'((c."{col}"::numeric - p."{col}"::numeric) / nullif(abs(p."{col}"::numeric), 0)) as "{col}_pct_change"'
-                )
-        for s_m in spec.share_of_total:
-            sel_parts.append(f'c."{s_m}_share" as "{s_m}_share"')
-        sel_parts.append("coalesce(c.row_count, 0)::int as row_count")
-
-        having_sql = ""
-        if spec.having:
-            h_clauses = [_having_sql(h, params, i) for i, h in enumerate(spec.having)]
-            having_sql = "where " + " and ".join(h_clauses)
-
-        if spec.sort_by:
-            order_sql = "order by " + ", ".join(f'"{s.field}" {s.direction} nulls last' for s in spec.sort_by)
+            sel_parts.append(
+                f'((coalesce(c."{col}"::numeric, 0) - p."{col}"::numeric) / nullif(abs(p."{col}"::numeric), 0)) as "{col}_pct_change"'
+            )
         else:
-            first_m = spec.measures[0].name
-            order_sql = f'order by "{first_m}" desc nulls last'
+            sel_parts.append(f'(c."{col}"::numeric - p."{col}"::numeric) as "{col}_change"')
+            sel_parts.append(
+                f'((c."{col}"::numeric - p."{col}"::numeric) / nullif(abs(p."{col}"::numeric), 0)) as "{col}_pct_change"'
+            )
+    for s_m in spec.share_of_total:
+        sel_parts.append(f'c."{s_m}_share" as "{s_m}_share"')
+    sel_parts.append("coalesce(c.row_count, 0)::int as row_count")
 
-        common_ctes = f"with {cur_cte}, {pri_cte}, {cur_agg}, {pri_agg}, {keys_cte}"
-        data_sql = f"""
+    having_sql = ""
+    if spec.having:
+        h_clauses = [_having_sql(h, params, i) for i, h in enumerate(spec.having)]
+        having_sql = "where " + " and ".join(h_clauses)
+
+    if spec.sort_by:
+        order_sql = "order by " + ", ".join(f'"{s.field}" {s.direction} nulls last' for s in spec.sort_by)
+    else:
+        first_m = spec.measures[0].name
+        order_sql = f'order by "{first_m}" desc nulls last'
+
+    common_ctes = f"with {cur_cte}, {pri_cte}, {cur_agg}, {pri_agg}, {keys_cte}"
+    data_sql = f"""
         {common_ctes},
         compared as (
           select {", ".join(sel_parts)}
@@ -145,7 +139,7 @@ def build_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str, dict[str
         {order_sql}
         limit %(limit)s
         """
-        labels_sql = f"""
+    labels_sql = f"""
         with {cur_cte}{cur_taint}, {pri_cte}{pri_taint}
         select coalesce(array_agg(distinct label_id), '{{}}'::int[]) as label_ids
         from (
@@ -154,7 +148,15 @@ def build_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str, dict[str
           select label_id from pri_taint
         ) u
         """
-        return data_sql.strip(), labels_sql.strip(), params
+    return data_sql.strip(), labels_sql.strip(), params
+
+
+def build_sql(spec: QuerySpec, permitted: list[int]) -> tuple[str, str, dict[str, Any]]:
+    """Build ``(data_sql, labels_sql, params)`` for ``spec``."""
+    params: dict[str, Any] = {"permitted": list(permitted), "kind": spec.kind, "limit": spec.limit + 1}
+
+    if spec.compare_to:
+        return _build_comparison_sql(spec, params)
 
     base_cte, taint_cte, extra_dims = _base_cte_sql(spec, params)
     include_period = bool(extra_dims)

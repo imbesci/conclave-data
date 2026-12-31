@@ -85,47 +85,9 @@ class CrmChangeWatcher(LabelLookup):
         except Exception as exc:
             log.warning("failed to release crm_change_cursor lease for %s: %s", self.consumer, exc)
 
-    async def poll(self) -> int:
-        """Fetch current note digests and report any added or modified notes.
-
-        The first poll for a consumer establishes the persisted baseline without emitting historic notes.
-        If another replica holds a live lease on the cursor row, this poll returns 0 immediately.
-        External HTTP calls run strictly outside any Postgres transaction or row lock.
-        """
-        db_url = self.db_url or state_url()
-        token = uuid.uuid4().hex
-
-        async with (
-            await connect(db_url, application_name="crm-change-watcher") as conn,
-            conn.transaction(),
-        ):
-            await conn.execute(
-                """
-                insert into crm_change_cursor (consumer)
-                values (%s)
-                on conflict (consumer) do nothing
-                """,
-                (self.consumer,),
-            )
-            cur = await (
-                await conn.execute(
-                    """
-                    update crm_change_cursor
-                    set lease_owner = %s,
-                        lease_until = now() + make_interval(secs => %s)
-                    where consumer = %s
-                      and (lease_until is null or lease_until <= now())
-                    returning seen, initialized, cursor_version
-                    """,
-                    (token, self.lease_seconds, self.consumer),
-                )
-            ).fetchone()
-        if not cur:
-            return 0
-
-        initialized = bool(cur["initialized"])
-        seen: dict[str, str] = dict(cur["seen"] or {})
-        cursor_version = int(cur.get("cursor_version") or 0)
+    async def _poll_under_lease(
+        self, db_url, token, initialized, seen: dict[str, str], cursor_version
+    ) -> int:
         renew_task = asyncio.create_task(self._renew_lease_loop(db_url, token))
         try:
             items = await self.crm.list_changes()
@@ -214,6 +176,49 @@ class CrmChangeWatcher(LabelLookup):
                     token[:8],
                 )
         return recorded
+
+    async def poll(self) -> int:
+        """Fetch current note digests and report any added or modified notes.
+
+        The first poll for a consumer establishes the persisted baseline without emitting historic notes.
+        If another replica holds a live lease on the cursor row, this poll returns 0 immediately.
+        External HTTP calls run strictly outside any Postgres transaction or row lock.
+        """
+        db_url = self.db_url or state_url()
+        token = uuid.uuid4().hex
+
+        async with (
+            await connect(db_url, application_name="crm-change-watcher") as conn,
+            conn.transaction(),
+        ):
+            await conn.execute(
+                """
+                insert into crm_change_cursor (consumer)
+                values (%s)
+                on conflict (consumer) do nothing
+                """,
+                (self.consumer,),
+            )
+            cur = await (
+                await conn.execute(
+                    """
+                    update crm_change_cursor
+                    set lease_owner = %s,
+                        lease_until = now() + make_interval(secs => %s)
+                    where consumer = %s
+                      and (lease_until is null or lease_until <= now())
+                    returning seen, initialized, cursor_version
+                    """,
+                    (token, self.lease_seconds, self.consumer),
+                )
+            ).fetchone()
+        if not cur:
+            return 0
+
+        initialized = bool(cur["initialized"])
+        seen: dict[str, str] = dict(cur["seen"] or {})
+        cursor_version = int(cur.get("cursor_version") or 0)
+        return await self._poll_under_lease(db_url, token, initialized, seen, cursor_version)
 
 
 def start_change_watcher(core: CoreClient, crm: Any) -> threading.Event:

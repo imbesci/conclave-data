@@ -161,6 +161,42 @@ def _report_unlocked(url: str, row: dict) -> Step:
         return Step(fresh["status"], None)
 
 
+def _put_off_verification(outbox_id: str, conn, verify_err: Exception | None, fresh) -> Step:
+    error = f"reverify deferred: {str(verify_err)[:400]}"
+    if _given_up(fresh):
+        conn.execute(
+            "update outbox set status = 'failed', error = %s, note = %s where outbox_id = %s",
+            (error, NOTE_GAVE_UP, outbox_id),
+        )
+        return Step("failed", 0)
+    tries = fresh["verify_attempts"] + 1
+    pause = _pause(tries)
+    conn.execute(
+        """update outbox set verify_attempts = %s, next_attempt_at = %s, error = %s,
+                         first_failed_at = coalesce(first_failed_at, now()) where outbox_id = %s""",
+        (tries, _at(pause), error, outbox_id),
+    )
+    return Step("queued", pause)
+
+
+def _step_without_sending(conn, row: dict, outbox_id: str) -> Step | None:
+    """What becomes of a row that is not sent now, or None when it is this row's turn."""
+    if row["status"] == "sending":
+        stale_at = row["claimed_at"] + timedelta(minutes=SENDING_MINUTES)
+        if stale_at > datetime.now(UTC):
+            return Step("sending", _left(stale_at))
+        conn.execute(
+            "update outbox set status = 'unconfirmed', error = 'the relay stopped while sending', note = %s where outbox_id = %s",
+            (NOTE_UNCONFIRMED, outbox_id),
+        )
+        return Step("unconfirmed", 0)
+    if row["status"] not in ("queued", "failed", "blocked", "unconfirmed"):
+        return Step(row["status"], None)
+    if row["status"] == "queued" and row["next_attempt_at"] and row["next_attempt_at"] > datetime.now(UTC):
+        return Step("queued", _left(row["next_attempt_at"]))
+    return None
+
+
 def attend(outbox_id: str, url: str | None = None) -> Step:
     """Take the row's next step: send it, or tell core that it did not go out. Safe to repeat at any moment.
 
@@ -189,23 +225,9 @@ def attend(outbox_id: str, url: str | None = None) -> Step:
         )
         if not current_trace_id():
             parent_carrier = {"traceparent": row["traceparent"]} if row.get("traceparent") else None
-        if row["status"] == "sending":
-            stale_at = row["claimed_at"] + timedelta(minutes=SENDING_MINUTES)
-            if stale_at > datetime.now(UTC):
-                return Step("sending", _left(stale_at))
-            conn.execute(
-                "update outbox set status = 'unconfirmed', error = 'the relay stopped while sending', note = %s where outbox_id = %s",
-                (NOTE_UNCONFIRMED, outbox_id),
-            )
-            return Step("unconfirmed", 0)
-        if row["status"] not in ("queued", "failed", "blocked", "unconfirmed"):
-            return Step(row["status"], None)
-        if (
-            row["status"] == "queued"
-            and row["next_attempt_at"]
-            and row["next_attempt_at"] > datetime.now(UTC)
-        ):
-            return Step("queued", _left(row["next_attempt_at"]))
+        waiting = _step_without_sending(conn, row, outbox_id)
+        if waiting is not None:
+            return waiting
 
     ctx_mgr = (
         start_span("outbox.attend", parent_carrier=parent_carrier, **domain_fields)
@@ -241,21 +263,7 @@ def attend(outbox_id: str, url: str | None = None) -> Step:
             if fresh["payload"] != row["payload"] or fresh["label_ids"] != row["label_ids"]:
                 return Step("queued", 0)
             if verify_err is not None:
-                error = f"reverify deferred: {str(verify_err)[:400]}"
-                if _given_up(fresh):
-                    conn.execute(
-                        "update outbox set status = 'failed', error = %s, note = %s where outbox_id = %s",
-                        (error, NOTE_GAVE_UP, outbox_id),
-                    )
-                    return Step("failed", 0)
-                tries = fresh["verify_attempts"] + 1
-                pause = _pause(tries)
-                conn.execute(
-                    """update outbox set verify_attempts = %s, next_attempt_at = %s, error = %s,
-                         first_failed_at = coalesce(first_failed_at, now()) where outbox_id = %s""",
-                    (tries, _at(pause), error, outbox_id),
-                )
-                return Step("queued", pause)
+                return _put_off_verification(outbox_id, conn, verify_err, fresh)
             if block_reason:
                 conn.execute(
                     "update outbox set status = 'blocked', error = %s, note = %s where outbox_id = %s",
